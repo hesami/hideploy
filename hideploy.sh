@@ -1269,7 +1269,12 @@ generate_project_files() {
     # Versions: GEN_PHP / GEN_NODE (set by the caller after asking the user), else the project's own, else the suggestion
     local php="${GEN_PHP:-${PHP_VERSION:-$DEFAULT_PHP_VERSION}}" node="${GEN_NODE:-${NODE_VERSION:-$DEFAULT_NODE_VERSION}}"
     tmp="$(mktemp -d)"
-    if [ "$type" = "nextjs" ]; then
+    if [ "$type" = microservice ]; then
+        tpl_microservice_dockerfile "$pm" | sed "s|__NODE_VERSION__|$node|g" > "$tmp/Dockerfile"
+        tpl_next_compose microservice | sed "s|__NODE_VERSION__|$node|g" > "$tmp/docker-compose.prod.yml"
+        tpl_microservice_ignore > "$tmp/.dockerignore"
+        tpl_next_ci microservice | sed -e "s|__TAG__|$tag|g" -e "s|__BRANCH__|$branch|g" -e "s|__NOTIFY_SPOOL__|$NOTIFY_SPOOL|g" > "$tmp/.gitlab-ci.yml"
+    elif [ "$type" = "nextjs" ]; then
         tpl_next_dockerfile "$pm" | sed "s|__NODE_VERSION__|$node|g" > "$tmp/Dockerfile"
         tpl_next_compose          | sed "s|__NODE_VERSION__|$node|g" > "$tmp/docker-compose.prod.yml"
         tpl_next_dockerignore     > "$tmp/.dockerignore"
@@ -1296,7 +1301,7 @@ generate_project_files() {
 # validate_project_files DIR DOMAIN  -> prints problems, returns number of problems
 validate_project_files() {
     local dir="$1" domain="$2" problems=0 f
-    if [ "${3:-laravel}" = "nextjs" ]; then validate_next_files "$dir" "$domain"; return $?; fi
+    if is_node_project "${3:-laravel}"; then validate_next_files "$dir" "$domain" "$3"; return $?; fi
     for f in Dockerfile docker-compose.prod.yml .dockerignore .gitlab-ci.yml; do
         if [ ! -f "$dir/$f" ]; then err "Missing file: $f"; problems=$((problems+1)); fi
     done
@@ -1332,7 +1337,7 @@ validate_project_files() {
 menu_generate_files() {
     clear; banner "3) Generate Project Files" "$C_YELLOW"
     explain \
-        "Creates the 4 standard files that must live INSIDE your Laravel project (and be committed to git):" \
+        "Creates the 4 standard files that must live INSIDE your project (and be committed to git):" \
         "  Dockerfile, docker-compose.prod.yml, .dockerignore, .gitlab-ci.yml" \
         "They are generic: the same files work for every project. Server-specific values are kept in" \
         "'.deploy.env' on the server, so they never change the files in your repository."
@@ -1341,8 +1346,13 @@ menu_generate_files() {
     echo " Project type:"
     echo "  1) Laravel (PHP)"
     echo "  2) Next.js (Node)"
+    echo "  3) Node.js Microservice"
     read -r -p "Select [1]: " tchoice
-    if [ "$tchoice" = "2" ]; then
+    if [ "$tchoice" = "3" ]; then
+        ptype="microservice"
+        explain "One HTTP service, no frontend build. Choose the package manager matching your committed lock file."
+        while true; do ask "Package manager (npm / pnpm / yarn)" "npm" pm; pm="${pm,,}"; [[ "$pm" =~ ^(npm|pnpm|yarn)$ ]] && break; err "Choose npm, pnpm or yarn."; done
+    elif [ "$tchoice" = "2" ]; then
         ptype="nextjs"
         explain "Next.js files: a multi-stage Dockerfile (standalone output), docker-compose.prod.yml, .dockerignore and .gitlab-ci.yml."
         while true; do ask "Package manager (pnpm is recommended / npm / yarn)" "pnpm" pm; pm="${pm,,}"; [[ "$pm" =~ ^(pnpm|npm|yarn)$ ]] && break; err "Choose pnpm, npm or yarn."; done
@@ -1353,7 +1363,7 @@ menu_generate_files() {
     tag="${tag:-production}"
     cfg_set RUNNER_TAG "$tag"
     GEN_PHP=""; GEN_NODE=""
-    if [ "$ptype" = "nextjs" ]; then
+    if is_node_project "$ptype"; then
         explain "The project is on your computer, so HiDeploy cannot read its package.json. If you know it, type the 'engines.node' value (for example >=20); otherwise just press Enter."
         ask "Node requirement from package.json (Enter = none)" "" nreq
         suggest_node_from "$nreq"
@@ -1440,7 +1450,7 @@ write_vhost() {
     local domain="$1" container="$2" mode="$3" out="$NGINX_DIR/conf.d/$1.conf" root
     if [ "${4:-laravel}" = "pma" ]; then write_pma_vhost "$domain" "$mode"; return; fi
     if [ "${4:-laravel}" = "mailweb" ]; then write_mailweb_vhost "$domain" "$mode"; return; fi
-    if [ "${4:-laravel}" = "nextjs" ]; then write_next_vhost "$domain" "$container" "$mode"; return; fi
+    if is_node_project "${4:-laravel}"; then write_next_vhost "$domain" "$container" "$mode" "$4"; return; fi
     ensure_maintenance_page
     root="$PROJECTS_DIR/$domain/public"
     {
@@ -1936,7 +1946,7 @@ deploy_project_inner() {
         info "Pulling latest code from origin/$BRANCH"
         git_sync "$path" "$BRANCH" || { err "git update failed."; return 1; }
     fi
-    if is_next; then
+    if is_node_project; then
         info "Building the image and starting the container (the current version keeps serving until the new one is ready)"
         dc up -d --build || { err "Build failed. The previous version is still running."; return 1; }
         wait_healthy || return 1
@@ -2011,12 +2021,15 @@ git_wait_lock() {
 # git_sync PATH BRANCH — update the server copy to the latest origin/BRANCH
 git_sync() {
     git_wait_lock "$1" || return 1
-    as_runner git -C "$1" fetch origin "$2" && as_runner git -C "$1" reset --hard "origin/$2"
+    as_runner git -C "$1" fetch origin "$2" || return 1
+    microservice_checkout_ok "$1" "origin/$2" || return 1
+    as_runner git -C "$1" reset --hard "origin/$2"
 }
 
 # git_reset_to PATH COMMIT — put the server copy on a specific version
 git_reset_to() {
     git_wait_lock "$1" || return 1
+    microservice_checkout_ok "$1" "$2" || return 1
     as_runner git -C "$1" reset --hard "$2"
 }
 
@@ -2056,10 +2069,10 @@ project_add_database() {
         warn "This project already has a database configured ($(env_get "$path/.env" DB_DATABASE), $(db_engine_label "$(db_engine_of "$path")"))."
         confirm "Configure another one anyway?" n || return 0
     fi
-    local kind="laravel"; is_next && kind="nextjs"
+    local kind="laravel"; is_node_project && kind="nextjs"
     PROV_ENGINE=""
     db_choose_engine "$kind" || return 1
-    if [ "$PROV_ENGINE" = "postgres" ] && ! is_next && ! laravel_pg_ready "$path"; then
+    if [ "$PROV_ENGINE" = "postgres" ] && ! is_node_project && ! laravel_pg_ready "$path"; then
         warn "This project's PHP image has no PostgreSQL driver (pdo_pgsql): its Dockerfile was made by an older HiDeploy."
         explain "Fix: main menu 3) Generate Project Files, copy the new Dockerfile into your repository, push, and let the pipeline rebuild."                 "Until then the site cannot connect to PostgreSQL."
         confirm "Continue anyway (the database and .env are prepared now)?" n || return 0
@@ -2068,7 +2081,7 @@ project_add_database() {
     db_provision "$(basename "$path")" || return 1
     env_set "$path/.deploy.env" DB_ENGINE "$PROV_ENGINE"
     DB_ENGINE="$PROV_ENGINE"
-    if is_next; then
+    if is_node_project; then
         write_db_env_next "$path"
         env_set "$path/.deploy.env" USE_DATABASE yes
         USE_DATABASE="yes"
@@ -2220,7 +2233,7 @@ project_restore_db() {
            confirm "Continue?" n || { info "Cancelled."; return 0; } ;;
         *) info "Cancelled."; return 0 ;;
     esac
-    if ! is_next && container_running "$CONTAINER_NAME" && confirm "Put the site in maintenance mode during the restore?" y; then
+    if ! is_node_project && container_running "$CONTAINER_NAME" && confirm "Put the site in maintenance mode during the restore?" y; then
         artisan down --retry=60 >/dev/null 2>&1 && maint="yes"
     fi
     if [ "$mode" = "1" ]; then
@@ -2232,10 +2245,10 @@ project_restore_db() {
         [ "$mode" = "1" ] && warn "The database was replaced before the failure. Your safety backup is in $BACKUP_DIR (restore it with this same menu)."
         return 1
     fi
-    if ! is_next && confirm "Run pending migrations now (needed if your code is newer than the backup)?" y; then
+    if ! is_node_project && confirm "Run pending migrations now (needed if your code is newer than the backup)?" y; then
         artisan migrate --force || warn "Migration reported an error."
     fi
-    if ! is_next; then artisan optimize:clear >/dev/null 2>&1 && artisan optimize >/dev/null 2>&1; artisan queue:restart >/dev/null 2>&1; fi
+    if ! is_node_project; then artisan optimize:clear >/dev/null 2>&1 && artisan optimize >/dev/null 2>&1; artisan queue:restart >/dev/null 2>&1; fi
     ok "Restore complete. Check the site in your browser."
 }
 
@@ -2386,7 +2399,7 @@ project_rollback() {
 project_maintenance_toggle() {
     local path="$1"
     load_project "$path" || return 1
-    is_next && { info "Maintenance mode is a Laravel feature. For Next.js, nginx shows a friendly page automatically while the container restarts."; return 0; }
+    is_node_project && { info "Maintenance mode is a Laravel feature. For Node.js projects, nginx shows a friendly page automatically while the container restarts."; return 0; }
     container_running "$CONTAINER_NAME" || { err "The project container is not running."; return 1; }
     if [ -f "$path/storage/framework/down" ]; then
         warn "The site is in MAINTENANCE mode (visitors cannot use it)."
@@ -2448,7 +2461,70 @@ project_deploy_menu() {
 # image (built from your repo), so deployments build a new image while the old one keeps serving.
 # Laravel projects are unaffected: PROJECT_TYPE in .deploy.env defaults to "laravel".
 
-is_next() { [ "${PROJECT_TYPE:-laravel}" = "nextjs" ]; }
+is_node_project() {
+    case "${1:-${PROJECT_TYPE:-laravel}}" in nextjs|microservice) return 0 ;; *) return 1 ;; esac
+}
+
+tpl_microservice_dockerfile() {
+    local lock install
+    case "$1" in
+        pnpm) lock="pnpm-lock.yaml"; install="(command -v corepack || npm install -g corepack) && corepack enable && pnpm install --frozen-lockfile --prod" ;;
+        yarn) lock="yarn.lock"; install="(command -v yarn || npm install -g yarn@1) && yarn install --frozen-lockfile --production" ;;
+        *) lock="package-lock.json"; install="npm ci --omit=dev --no-audit --no-fund" ;;
+    esac
+    cat <<EOF
+# Generated by HiDeploy (Node.js Microservice).
+ARG NODE_VERSION=__NODE_VERSION__
+FROM node:\${NODE_VERSION}-alpine AS deps
+WORKDIR /app
+COPY package.json $lock ./
+RUN mkdir -p node_modules && $install
+
+FROM node:\${NODE_VERSION}-alpine
+ARG APP_UID=1000
+ARG APP_GID=1000
+ARG APP_PORT=3000
+ENV NODE_ENV=production PORT=\${APP_PORT}
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+USER \${APP_UID}:\${APP_GID}
+EXPOSE \${APP_PORT}
+CMD ["node", "index.js"]
+EOF
+}
+
+tpl_microservice_ignore() {
+    cat <<'EOF'
+**/node_modules
+**/.git
+**/.env*
+**/.deploy.*
+**/.npmrc
+**/logs
+**/*.log
+uploads
+coverage
+.gitlab-ci.yml
+docker-compose*.yml
+EOF
+}
+
+# Protect server files before a pull or rollback replaces the working tree.
+microservice_checkout_ok() {
+    local dir="$1" ref="$2" tracked
+    [ "$(kv_get "$dir/.deploy.env" PROJECT_TYPE)" = microservice ] || return 0
+    tracked="$(as_runner git -C "$dir" ls-tree --name-only "$ref" -- .env .deploy.env uploads)" || return 1
+    [ -z "$tracked" ] || { err "Cannot deploy $ref. Keep .env, .deploy.env and uploads outside git."; return 1; }
+}
+
+microservice_source_ok() {
+    local dir="$1" entry="$2"
+    [ -f "$dir/package.json" ] || { err "Missing package.json."; return 1; }
+    [ "$(detect_pm "$dir")" != none ] || { err "Commit package-lock.json, pnpm-lock.yaml or yarn.lock first."; return 1; }
+    [[ "$entry" =~ ^([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.[cm]?js$ ]] && [ -f "$dir/$entry" ] ||
+        { err "Missing or invalid entry point: $entry. Use a relative path such as index.js or src/server.mjs."; return 1; }
+}
 
 urlencode() {
     local s="$1" out="" i c
@@ -2519,6 +2595,31 @@ EOF
 }
 
 tpl_next_compose() {
+    if [ "${1:-nextjs}" = microservice ]; then
+        cat <<'EOF'
+# Generated by HiDeploy (Node.js Microservice).
+services:
+  app:
+    build:
+      context: .
+      args:
+        NODE_VERSION: ${NODE_VERSION:-__NODE_VERSION__}
+        APP_UID: ${APP_UID:?APP_UID missing}
+        APP_GID: ${APP_GID:?APP_GID missing}
+        APP_PORT: ${APP_PORT:-3000}
+    container_name: ${CONTAINER_NAME:?CONTAINER_NAME missing in .deploy.env}
+    restart: unless-stopped
+    init: true
+    group_add:
+      - "${ENV_GID:?ENV_GID missing in .deploy.env}"
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./uploads:/app/uploads
+    command: ["node", "--env-file=.env", "${APP_ENTRY:-index.js}"]
+    expose:
+      - "${APP_PORT:-3000}"
+EOF
+    else
     cat <<'EOF'
 # Generated by HiDeploy (Next.js) — generic file, identical for every Next.js project.
 # Server-specific values come from ".deploy.env"; runtime secrets come from ".env" (both live on the server, not in git).
@@ -2534,6 +2635,9 @@ services:
     init: true
     env_file:
       - .env
+EOF
+    fi
+    cat <<'EOF'
     environment:
       PORT: ${APP_PORT:-3000}
       NODE_OPTIONS: "--max-old-space-size=${NODE_HEAP_MB:-384}"
@@ -2572,8 +2676,12 @@ EOF
 }
 
 tpl_next_ci() {
+    if [ "${1:-nextjs}" = microservice ]; then
+        echo "# Generated by HiDeploy (Node.js Microservice)."
+    else
+        echo "# Generated by HiDeploy (Next.js)."
+    fi
     cat <<'EOF'
-# Generated by HiDeploy (Next.js).
 # Runs on the production server through the GitLab Runner (shell executor).
 stages:
   - deploy
@@ -2587,11 +2695,38 @@ deploy_production:
     - if: '$CI_COMMIT_BRANCH == "__BRANCH__"'
   variables:
     GIT_STRATEGY: none
+EOF
+    if [ "${1:-nextjs}" = microservice ]; then
+        cat <<'EOF'
+  script:
+    - |
+      set -euo pipefail
+      # Resolve the checkout by GitLab project and branch, even after a domain change.
+      DEPLOY_PATH=""
+      for path in /var/www/projects/*; do
+        [ -f "$path/.deploy.env" ] || continue
+        grep -qxF PROJECT_TYPE=microservice "$path/.deploy.env" || continue
+        grep -qxF "BRANCH=$CI_COMMIT_BRANCH" "$path/.deploy.env" || continue
+        remote="$(git -C "$path" remote get-url origin)" || continue
+        case "${remote%.git}" in
+          "git@$CI_SERVER_HOST:$CI_PROJECT_PATH"|"ssh://git@$CI_SERVER_HOST/$CI_PROJECT_PATH"|"ssh://git@$CI_SERVER_HOST:"*"/$CI_PROJECT_PATH") ;;
+          *) continue ;;
+        esac
+        [ -z "$DEPLOY_PATH" ] || { echo "Multiple matching checkouts. Check project settings."; exit 1; }
+        DEPLOY_PATH="$path"
+      done
+      cd "${DEPLOY_PATH:?No matching microservice. Run Deploy New Project first.}"
+EOF
+    else
+        cat <<'EOF'
     DEPLOY_PATH: "__DEPLOY_PATH__"
   script:
     - |
       set -euo pipefail
       cd "$DEPLOY_PATH"
+EOF
+    fi
+    cat <<'EOF'
       set -a; . ./.deploy.env; set +a
 
       dc()     { docker compose -p "$CONTAINER_NAME" --env-file .deploy.env -f docker-compose.prod.yml "$@"; }
@@ -2621,6 +2756,14 @@ deploy_production:
 
       echo "==> Updating code"
       git fetch origin "$CI_COMMIT_BRANCH"
+EOF
+    if [ "${1:-nextjs}" = microservice ]; then
+        cat <<'EOF'
+      tracked="$(git ls-tree --name-only "origin/$CI_COMMIT_BRANCH" -- .env .deploy.env uploads)"
+      [ -z "$tracked" ] || { echo "Keep .env, .deploy.env and uploads outside git."; exit 1; }
+EOF
+    fi
+    cat <<'EOF'
       git reset --hard "origin/$CI_COMMIT_BRANCH"
 
       echo "==> Building the image (the current version keeps serving until the new one is ready)"
@@ -2634,8 +2777,16 @@ deploy_production:
         sleep 2
       done
       if [ "$status" != "healthy" ]; then
+EOF
+    if [ "${1:-nextjs}" = microservice ]; then
+        echo '        echo "Container status: $status. Check logs in Manage Projects."'
+    else
+        cat <<'EOF'
         echo "The container did not become healthy (status: $status). Last log lines:"
         docker logs --tail 40 "$CONTAINER_NAME" || true
+EOF
+    fi
+    cat <<'EOF'
         exit 1
       fi
       docker image prune -f >/dev/null 2>&1 || true
@@ -2652,7 +2803,7 @@ EOF
 
 # validate_next_files DIR DOMAIN -> prints problems, returns the number of problems
 validate_next_files() {
-    local dir="$1" domain="$2" problems=0 f pm_df pm_lock
+    local dir="$1" domain="$2" problems=0 f pm_df pm_lock kind="${3:-nextjs}"
     for f in Dockerfile docker-compose.prod.yml .dockerignore .gitlab-ci.yml; do
         if [ ! -f "$dir/$f" ]; then err "Missing file: $f"; problems=$((problems+1)); fi
     done
@@ -2660,11 +2811,19 @@ validate_next_files() {
         grep -qE '^  app:' "$dir/docker-compose.prod.yml"       || { err "docker-compose.prod.yml: the service must be named 'app'."; problems=$((problems+1)); }
         grep -q 'web_network' "$dir/docker-compose.prod.yml"    || { err "docker-compose.prod.yml: must join the external network 'web_network'."; problems=$((problems+1)); }
         grep -q 'CONTAINER_NAME' "$dir/docker-compose.prod.yml" || { err "docker-compose.prod.yml: use container_name: \${CONTAINER_NAME}."; problems=$((problems+1)); }
-        grep -q 'env_file' "$dir/docker-compose.prod.yml"       || warn "docker-compose.prod.yml: no env_file: the server's .env will not reach the app at runtime."
+        if [ "$kind" = microservice ]; then
+            grep -q '/app/.env:ro' "$dir/docker-compose.prod.yml" || { err "Mount .env read-only in the app container."; problems=$((problems+1)); }
+        else
+            grep -q 'env_file' "$dir/docker-compose.prod.yml"       || warn "docker-compose.prod.yml: no env_file: the server's .env will not reach the app at runtime."
+        fi
         grep -q 'healthcheck' "$dir/docker-compose.prod.yml"    || warn "docker-compose.prod.yml: no healthcheck: deployments cannot confirm that the new version started."
     fi
     if [ -f "$dir/Dockerfile" ]; then
-        grep -q '.next/standalone' "$dir/Dockerfile"            || { err "Dockerfile: it must copy .next/standalone (Next.js standalone output)."; problems=$((problems+1)); }
+        if [ "$kind" = microservice ]; then
+            grep -q 'ARG APP_PORT' "$dir/Dockerfile" || { err "Dockerfile: missing ARG APP_PORT."; problems=$((problems+1)); }
+        else
+            grep -q '.next/standalone' "$dir/Dockerfile"            || { err "Dockerfile: it must copy .next/standalone (Next.js standalone output)."; problems=$((problems+1)); }
+        fi
         pm_df="npm"
         grep -q 'pnpm install' "$dir/Dockerfile" && pm_df="pnpm"
         grep -q 'yarn install' "$dir/Dockerfile" && pm_df="yarn"
@@ -2676,9 +2835,12 @@ validate_next_files() {
     fi
     if [ -f "$dir/.gitlab-ci.yml" ]; then
         grep -q '.deploy.env' "$dir/.gitlab-ci.yml"             || { err ".gitlab-ci.yml: should load .deploy.env on the server."; problems=$((problems+1)); }
-        grep -q "$PROJECTS_DIR/$domain" "$dir/.gitlab-ci.yml"   || warn ".gitlab-ci.yml: DEPLOY_PATH is not '$PROJECTS_DIR/$domain'."
+        [ "$kind" = microservice ] || grep -q "$PROJECTS_DIR/$domain" "$dir/.gitlab-ci.yml"   || warn ".gitlab-ci.yml: DEPLOY_PATH is not '$PROJECTS_DIR/$domain'."
     fi
-    if [ -f "$dir/package.json" ]; then
+    if [ "$kind" = microservice ]; then
+        microservice_source_ok "$dir" "${4:-index.js}" || problems=$((problems+1))
+        grep -qxF -e '**/.env*' -e '.env' -e '.env*' "$dir/.dockerignore" 2>/dev/null || { err "Exclude .env from the Docker build."; problems=$((problems+1)); }
+    elif [ -f "$dir/package.json" ]; then
         grep -q '"next"' "$dir/package.json" || { err "package.json does not list 'next': is this a Next.js project?"; problems=$((problems+1)); }
         if ! grep -qs 'standalone' "$dir"/next.config.* 2>/dev/null; then
             err "next.config.* must contain  output: 'standalone'  (needed for the small production image)."
@@ -2741,7 +2903,7 @@ tpl_next_common() {
         add_header Cache-Control "no-store" always;
     }
 EOF
-    perf_next_static
+    [ "${1:-nextjs}" = microservice ] || perf_next_static
     cat <<'EOF'
 
     location / {
@@ -2770,7 +2932,7 @@ write_next_vhost() {
             echo "    listen 80;"
             echo "    server_name __DOMAIN__;"
             perf_server_extras http
-            tpl_next_common
+            tpl_next_common "${4:-nextjs}"
             echo "}"
         else
             echo "server {"
@@ -2789,7 +2951,7 @@ write_next_vhost() {
             echo "    ssl_protocols TLSv1.2 TLSv1.3;"
             echo "    ssl_session_cache shared:SSL:10m;"
             perf_server_extras https
-            tpl_next_common
+            tpl_next_common "${4:-nextjs}"
             echo "}"
         fi
     } | sed -e "s|__DOMAIN__|$domain|g" -e "s|__CONTAINER__|$container|g" -e "s|__PORT__|$port|g" -e "s|__AE__|$(brotli_ae_line)|g" > "$out"
@@ -2799,11 +2961,12 @@ write_next_vhost() {
 # ---------- project menu ---------------------------------------------------
 
 menu_project_next() {
-    local path="$1" c cmd domain
+    local path="$1" c cmd domain label="Next.js"
     domain="$(basename "$path")"
     while true; do
         load_project "$path" || return
-        clear; banner "Next.js project: $domain" "$C_GREEN"
+        [ "$PROJECT_TYPE" = microservice ] && label="Node.js Microservice"
+        clear; banner "$label project: $domain" "$C_GREEN"
         printf '  Container: %s (%s)   Port: %s   Path: %s\n\n' "$CONTAINER_NAME" \
             "$(container_running "$CONTAINER_NAME" && echo running || echo stopped)" "${APP_PORT:-3000}" "$APP_PATH"
         echo " 1) Manual deploy (pull + build image + start)"
@@ -2834,7 +2997,7 @@ menu_project_next() {
                pause ;;
             3) docker exec "$CONTAINER_NAME" ps; pause ;;
             4) nano "$path/.env"
-               explain "Runtime variables are read when the container starts. Variables starting with NEXT_PUBLIC_ are baked in at BUILD time: use 'Manual deploy' for those."
+               [ "$PROJECT_TYPE" = microservice ] || explain "Runtime variables are read when the container starts. Variables starting with NEXT_PUBLIC_ are baked in at BUILD time: use 'Manual deploy' for those."
                if confirm "Recreate the container now so it reads the new .env?" y; then
                    dc up -d --force-recreate && wait_healthy && ok "Container restarted with the new .env."
                fi
@@ -2842,7 +3005,7 @@ menu_project_next() {
             5) info "Type 'exit' to leave the container."; docker exec -it "$CONTAINER_NAME" sh ;;
             6) dc restart && ok "Restarted."; pause ;;
             7) project_backup "$path"; pause ;;
-            8) ssl_setup "$domain" "$CONTAINER_NAME" nextjs; pause ;;
+            8) ssl_setup "$domain" "$CONTAINER_NAME" "$PROJECT_TYPE"; pause ;;
             9) project_add_database "$path"; pause ;;
             10) project_restore_db "$path"; pause ;;
             11) project_deploy_menu "$path" ;;
@@ -2858,12 +3021,18 @@ menu_project_next() {
 # ---------- deployment wizard ----------------------------------------------
 
 deploy_wizard_nextjs() {
+    local kind="${1:-nextjs}" label="Next.js" entry="index.js" env_gid="" existing=no
     local domain repo branch tag path container mem mem_norm uid gid grp ssl_ok=0 skip_ssl=0 c
     local use_db port heap detected pm ip sqlfile db_line scheme dp_ok ram
     PROV_DB=""; PROV_USER=""; PROV_PASS=""; PROV_ENGINE=""
-    explain \
-        "Next.js wizard: DNS check -> clone -> settings -> project files -> database -> .env -> build -> nginx -> SSL -> CI/CD guide" \
-        "The site is built into a small Docker image (standalone output). pnpm is recommended and used by default."
+    if [ "$kind" = microservice ]; then
+        label="Node.js Microservice"
+        explain "$label wizard: DNS check -> clone -> settings -> project files -> runtime -> .env -> build -> nginx -> SSL -> CI/CD guide"
+    else
+        explain \
+            "Next.js wizard: DNS check -> clone -> settings -> project files -> database -> .env -> build -> nginx -> SSL -> CI/CD guide" \
+            "The site is built into a small Docker image (standalone output). pnpm is recommended and used by default."
+    fi
     echo ""
 
     section "Step 1/10 · Domain"
@@ -2917,43 +3086,84 @@ deploy_wizard_nextjs() {
         ok "Cloned into $path"
     fi
     as_runner git -C "$path" config core.fileMode false
-    [ -f "$path/package.json" ] && grep -q '"next"' "$path/package.json" \
-        || { err "This does not look like a Next.js project (package.json with 'next' is missing)."; pause; return; }
+    if [ "$kind" = microservice ]; then
+        [[ "$branch" =~ ^[a-zA-Z0-9_./-]+$ ]] || { err "Use a simple branch name such as main or release/v1."; pause; return; }
+        local tracked
+        tracked="$(as_runner git -C "$path" ls-files -- .env .deploy.env uploads)" || { err "Cannot check tracked files."; pause; return; }
+        if [ -L "$path/.env" ] || [ -L "$path/.deploy.env" ] || [ -L "$path/uploads" ] ||
+           [ -n "$tracked" ]; then
+            err "Keep .env, .deploy.env and uploads outside git and remove symbolic links for these paths."; pause; return
+        fi
+        if [ -f "$path/.deploy.env" ]; then
+            [ "$(kv_get "$path/.deploy.env" PROJECT_TYPE)" = microservice ] || { err "This domain already has a different project type."; pause; return; }
+            existing=yes
+            entry="$(kv_get "$path/.deploy.env" APP_ENTRY)"
+        fi
+        ask "Node entry point relative to the project root" "${entry:-index.js}" entry
+        microservice_source_ok "$path" "$entry" || { pause; return; }
+    else
+        [ -f "$path/package.json" ] && grep -q '"next"' "$path/package.json" \
+            || { err "This does not look like a Next.js project (package.json with 'next' is missing)."; pause; return; }
+    fi
 
     section "Step 5/10 · Server settings (.deploy.env)"
     explain "These values are specific to THIS server, so they are stored outside git, in $path/.deploy.env"
-    ask "Container name" "${domain//./-}" container
-    [[ "$container" =~ ^[a-z0-9][a-z0-9_.-]*$ ]] || { err "Invalid container name."; pause; return; }
-    ram="$(free -m | awk '/^Mem:/{print $2}')"
-    explain "This server has ${ram} MB of RAM. A Next.js app usually needs 256-512 MB at runtime. The BUILD needs about 1 GB (add swap: Prepare Server -> Swap)."
-    while true; do
-        ask "Memory limit for this container (e.g. 512m or 1g)" "512m" mem
-        [[ "$mem" =~ ^[0-9]+$ ]] && info "No unit given: using ${mem}m (m = megabytes)."
-        mem_norm="$(normalize_mem "$mem")" || { err "Invalid value. Use a number with a unit, like 512m or 1g."; continue; }
-        mem="$mem_norm"
-        if [ "$(mem_to_mb "$mem")" -lt 256 ]; then
-            warn "$mem is very low for Next.js."
-            confirm "Use $mem anyway?" n || continue
-        fi
-        break
-    done
-    heap=$(( $(mem_to_mb "$mem") * 70 / 100 ))
-    while true; do ask "Port the app listens on inside the container" "3000" port; [[ "$port" =~ ^[0-9]{2,5}$ ]] && break; err "Invalid port."; done
-    PICK_NODE="$(dockerfile_node_version "$path")"
-    if dockerfile_has_arg "$path" NODE_VERSION; then
-        pick_node "$path" "$PICK_NODE" || { info "Stopped."; pause; return; }
+    if [ "$existing" = yes ]; then
+        load_project "$path" || return
+        container="$CONTAINER_NAME"; mem="$MEM_LIMIT"; port="$APP_PORT"; heap="$NODE_HEAP_MB"
+        PICK_NODE="$NODE_VERSION"; branch="$BRANCH"
+        info "Keeping the existing server settings for $domain."
     else
-        PICK_NODE="${PICK_NODE:-$DEFAULT_NODE_VERSION}"
-        info "Node version: the Dockerfile in your repository builds Node $PICK_NODE (written into the file; to choose another one use main menu 3, then commit)."
+        ask "Container name" "${domain//./-}" container
+        [[ "$container" =~ ^[a-z0-9][a-z0-9_.-]*$ ]] || { err "Invalid container name."; pause; return; }
+        ram="$(free -m | awk '/^Mem:/{print $2}')"
+        if [ "$kind" = microservice ]; then
+            explain "This server has ${ram} MB of RAM. Allow space for the Node.js process and its dependencies."
+        else
+            explain "This server has ${ram} MB of RAM. A Next.js app usually needs 256-512 MB at runtime. The BUILD needs about 1 GB (add swap: Prepare Server -> Swap)."
+        fi
+        while true; do
+            ask "Memory limit for this container (e.g. 512m or 1g)" "512m" mem
+            [[ "$mem" =~ ^[0-9]+$ ]] && info "No unit given: using ${mem}m (m = megabytes)."
+            mem_norm="$(normalize_mem "$mem")" || { err "Invalid value. Use a number with a unit, like 512m or 1g."; continue; }
+            mem="$mem_norm"
+            if [ "$(mem_to_mb "$mem")" -lt 256 ]; then
+                warn "$mem is very low for $label."
+                confirm "Use $mem anyway?" n || continue
+            fi
+            break
+        done
+        heap=$(( $(mem_to_mb "$mem") * 70 / 100 ))
+        if [ "$kind" = microservice ]; then
+            while true; do
+                ask "Port the app listens on inside the container" "3000" port
+                [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) && break
+                err "Use a port from 1 to 65535."
+            done
+            pick_node "$path" || { info "Stopped."; pause; return; }
+            [ "${PICK_NODE%%.*}" -ge 22 ] || { err "Choose Node 22 or newer for the runtime .env loader."; pause; return; }
+        else
+            while true; do ask "Port the app listens on inside the container" "3000" port; [[ "$port" =~ ^[0-9]{2,5}$ ]] && break; err "Invalid port."; done
+            PICK_NODE="$(dockerfile_node_version "$path")"
+            if dockerfile_has_arg "$path" NODE_VERSION; then
+                pick_node "$path" "$PICK_NODE" || { info "Stopped."; pause; return; }
+            else
+                PICK_NODE="${PICK_NODE:-$DEFAULT_NODE_VERSION}"
+                info "Node version: the Dockerfile in your repository builds Node $PICK_NODE (written into the file; to choose another one use main menu 3, then commit)."
+            fi
+        fi
     fi
-    if confirm "Does this project use a database right now? (you can add one later)" n; then
+    if [ "$kind" = microservice ]; then
+        use_db=no
+    elif confirm "Does this project use a database right now? (you can add one later)" n; then
         use_db="yes"; db_choose_engine nextjs || { pause; return; }
     else use_db="no"; fi
     ask "GitLab runner tag used in .gitlab-ci.yml" "$(cfg_get RUNNER_TAG || true)" tag
     tag="${tag:-production}"; cfg_set RUNNER_TAG "$tag"
-    cat > "$path/.deploy.env" <<EOF
+    if [ "$existing" = no ]; then
+        cat > "$path/.deploy.env" <<EOF
 # Server-specific settings (not in git). Used by docker-compose.prod.yml and the CI pipeline.
-PROJECT_TYPE=nextjs
+PROJECT_TYPE=$kind
 DOMAIN=$domain
 BRANCH=$branch
 CONTAINER_NAME=$container
@@ -2967,70 +3177,95 @@ NODE_VERSION=$PICK_NODE
 USE_DATABASE=$use_db
 DB_ENGINE=${PROV_ENGINE:-mariadb}
 EOF
-    chown "$uid:$gid" "$path/.deploy.env"; chmod 640 "$path/.deploy.env"
-    grep -qxF '.deploy.env' "$path/.git/info/exclude" 2>/dev/null || echo '.deploy.env' >> "$path/.git/info/exclude"
-    ok ".deploy.env written."
+        chown "$uid:$gid" "$path/.deploy.env"; chmod 640 "$path/.deploy.env"
+        grep -qxF '.deploy.env' "$path/.git/info/exclude" 2>/dev/null || echo '.deploy.env' >> "$path/.git/info/exclude"
+        ok ".deploy.env written."
+    fi
 
     section "Step 6/10 · Project files check"
     detected="$(detect_pm "$path")"
     pm="pnpm"; [ "$detected" = "none" ] || pm="$detected"
-    if [ "$detected" = "none" ]; then
-        warn "No lock file found (pnpm-lock.yaml / package-lock.json / yarn.lock). Create one locally and commit it, e.g. 'pnpm install'."
-    elif [ "$detected" != "pnpm" ]; then
-        explain "Your project uses $detected. To switch to pnpm (faster): run 'pnpm import' locally, commit pnpm-lock.yaml and delete the old lock file."
+    if [ "$kind" = nextjs ]; then
+        if [ "$detected" = "none" ]; then
+            warn "No lock file found (pnpm-lock.yaml / package-lock.json / yarn.lock). Create one locally and commit it, e.g. 'pnpm install'."
+        elif [ "$detected" != "pnpm" ]; then
+            explain "Your project uses $detected. To switch to pnpm (faster): run 'pnpm import' locally, commit pnpm-lock.yaml and delete the old lock file."
+        fi
+        while true; do ask "Package manager for the build (pnpm / npm / yarn)" "$pm" pm; pm="${pm,,}"; [[ "$pm" =~ ^(pnpm|npm|yarn)$ ]] && break; err "Choose pnpm, npm or yarn."; done
     fi
-    while true; do ask "Package manager for the build (pnpm / npm / yarn)" "$pm" pm; pm="${pm,,}"; [[ "$pm" =~ ^(pnpm|npm|yarn)$ ]] && break; err "Choose pnpm, npm or yarn."; done
     while true; do
-        if validate_next_files "$path" "$domain"; then ok "All project files look good."; break; fi
+        if validate_next_files "$path" "$domain" "$kind" "$entry"; then ok "All project files look good."; break; fi
         echo ""
         echo " 1) I will add/fix them from my computer (recommended: keeps your repo as the source of truth)"
         echo " 2) Create the missing files here on the server (they will NOT be in git until you commit them)"
-        echo " 3) Continue anyway"
+        [ "$kind" = microservice ] || echo " 3) Continue anyway"
         echo " 4) Abort"
         read -r -p "Select: " c
         case "$c" in
-            1) generate_project_files "$TEMPLATES_DIR/$domain" "$domain" "$branch" "$tag" yes nextjs "$pm"
+            1) generate_project_files "$TEMPLATES_DIR/$domain" "$domain" "$branch" "$tag" yes "$kind" "$pm"
                ip="$(server_ip || echo SERVER_IP)"
                info "On your computer, inside the project folder, run:"
                printf '\n   %sscp -r root@%s:%s/. .%s\n   git add . && git commit -m "Add deployment files" && git push origin %s\n\n' "$C_GREEN" "$ip" "$TEMPLATES_DIR/$domain" "$C_RESET" "$branch"
-               explain "Also make sure next.config has  output: 'standalone'  and the lock file is committed."
+               [ "$kind" = microservice ] || explain "Also make sure next.config has  output: 'standalone'  and the lock file is committed."
                read -r -p "${C_MAGENTA}Press [Enter] after you pushed...${C_RESET}" _
                git_sync "$path" "$branch" || warn "Could not update the server copy. Fix the problem shown above, then choose option 1 again." ;;
-            2) generate_project_files "$path" "$domain" "$branch" "$tag" no nextjs "$pm"
+            2) generate_project_files "$path" "$domain" "$branch" "$tag" no "$kind" "$pm"
                chown "$uid:$gid" "$path"/Dockerfile "$path"/docker-compose.prod.yml "$path"/.dockerignore "$path"/.gitlab-ci.yml 2>/dev/null || true ;;
-            3) warn "Continuing with problems: the build may fail."; break ;;
+            3) [ "$kind" = microservice ] && continue; warn "Continuing with problems: the build may fail."; break ;;
             *) info "Aborted."; pause; return ;;
         esac
     done
 
-    section "Step 7/10 · Database"
-    if [ "$use_db" = "yes" ]; then
-        explain "Press Enter to accept a suggestion, or type your own value."
-        db_provision "$domain" || { pause; return; }
-        if confirm "Restore an existing SQL backup into this database now?" n; then
-            if pick_sql_file sqlfile; then
-                db_import_file "$PROV_DB" "$sqlfile" "$PROV_ENGINE" || warn "Import failed. You can retry later: Manage Projects -> your project -> Restore database."
+    if [ "$kind" = microservice ]; then
+        section "Step 7/10 · Runtime settings"
+        # Only the container receives this supplementary group. CI never reads .env.
+        getent group hideploy-env >/dev/null || groupadd --system hideploy-env || { err "Cannot create the runtime group."; pause; return; }
+        env_gid="$(getent group hideploy-env | cut -d: -f3)"
+        install -d -o "$uid" -g "$gid" "$path/uploads" || { pause; return; }
+        env_set "$path/.deploy.env" APP_ENTRY "$entry"
+        env_set "$path/.deploy.env" ENV_GID "$env_gid"
+        chown "root:$gid" "$path/.deploy.env" && chmod 640 "$path/.deploy.env" || { pause; return; }
+        for c in /.env /uploads/; do
+            grep -qxF "$c" "$path/.git/info/exclude" || echo "$c" >> "$path/.git/info/exclude"
+        done
+        ok "Runtime settings saved. The app must listen on 0.0.0.0:$port."
+    else
+        section "Step 7/10 · Database"
+        if [ "$use_db" = "yes" ]; then
+            explain "Press Enter to accept a suggestion, or type your own value."
+            db_provision "$domain" || { pause; return; }
+            if confirm "Restore an existing SQL backup into this database now?" n; then
+                if pick_sql_file sqlfile; then
+                    db_import_file "$PROV_DB" "$sqlfile" "$PROV_ENGINE" || warn "Import failed. You can retry later: Manage Projects -> your project -> Restore database."
+                fi
             fi
+        else
+            info "No database for this project. Add one later: Manage Projects -> your project -> Add a database."
         fi
-    else
-        info "No database for this project. Add one later: Manage Projects -> your project -> Add a database."
     fi
-
     section "Step 8/10 · Environment variables (.env)"
-    if [ ! -f "$path/.env" ]; then
-        if [ -f "$path/.env.example" ]; then cp "$path/.env.example" "$path/.env"; ok ".env created from .env.example."
-        else : > "$path/.env"; ok "Empty .env created."; fi
+    if [ "$kind" = microservice ]; then
+        if [ ! -f "$path/.env" ]; then
+            (umask 077; echo NODE_ENV=production > "$path/.env") || { pause; return; }
+        fi
+        chown "root:$env_gid" "$path/.env" && chmod 640 "$path/.env" || { pause; return; }
+        explain "Add API_KEY, CALLBACK_URL and other runtime values here or later in Manage Projects -> Edit .env."
+        if confirm "Open .env now (required if your service needs secrets to start)?" n; then nano "$path/.env"; fi
     else
-        ok ".env already exists: keeping it."
+        if [ ! -f "$path/.env" ]; then
+            if [ -f "$path/.env.example" ]; then cp "$path/.env.example" "$path/.env"; ok ".env created from .env.example."
+            else : > "$path/.env"; ok "Empty .env created."; fi
+        else
+            ok ".env already exists: keeping it."
+        fi
+        [ "$use_db" = "yes" ] && write_db_env_next "$path"
+        chown "$uid:$gid" "$path/.env"; chmod 640 "$path/.env"
+        explain \
+            "The .env file stays on the server (never in git). The container reads it when it starts." \
+            "Variables starting with NEXT_PUBLIC_ are baked into the JavaScript at BUILD time, so set them BEFORE the build." \
+            "Tip: in values, write a literal dollar sign as \$\$ (Docker Compose treats \$ specially)."
+        if confirm "Open .env in the editor now (set API URLs, secrets, NEXT_PUBLIC_* values)?" "$([ -s "$path/.env" ] && echo y || echo n)"; then nano "$path/.env"; fi
     fi
-    [ "$use_db" = "yes" ] && write_db_env_next "$path"
-    chown "$uid:$gid" "$path/.env"; chmod 640 "$path/.env"
-    explain \
-        "The .env file stays on the server (never in git). The container reads it when it starts." \
-        "Variables starting with NEXT_PUBLIC_ are baked into the JavaScript at BUILD time, so set them BEFORE the build." \
-        "Tip: in values, write a literal dollar sign as \$\$ (Docker Compose treats \$ specially)."
-    if confirm "Open .env in the editor now (set API URLs, secrets, NEXT_PUBLIC_* values)?" "$([ -s "$path/.env" ] && echo y || echo n)"; then nano "$path/.env"; fi
-
     section "Step 9/10 · Build and start"
     explain "The first build downloads Node and your dependencies and can take several minutes."
     dp_ok="yes"
@@ -3041,13 +3276,18 @@ EOF
     }
 
     section "Step 10/10 · nginx and SSL"
-    if apply_vhost "$domain" "$container" http nextjs; then
+    if [ "$existing" = yes ] && [ -f "$NGINX_DIR/letsencrypt/live/$domain/fullchain.pem" ]; then
+        nginx_refresh_project "$path" || { pause; return; }
+        ssl_ok=1
+    elif apply_vhost "$domain" "$container" http "$kind"; then
         ok "nginx now serves http://$domain"
     else
         err "Could not configure nginx."; pause; return
     fi
-    if [ "$skip_ssl" -eq 0 ] && confirm "Issue a free Let's Encrypt SSL certificate now?" y; then
-        ssl_setup "$domain" "$container" nextjs && ssl_ok=1
+    if [ "$ssl_ok" -eq 1 ]; then
+        ok "Keeping the existing certificate."
+    elif [ "$skip_ssl" -eq 0 ] && confirm "Issue a free Let's Encrypt SSL certificate now?" y; then
+        ssl_setup "$domain" "$container" "$kind" && ssl_ok=1
     else
         info "SSL skipped. Later: Manage Projects -> your project -> Setup / re-issue SSL."
     fi
@@ -3055,6 +3295,7 @@ EOF
     scheme="http"; [ "$ssl_ok" -eq 1 ] && scheme="https"
     echo ""; banner "Deployment complete" "$C_GREEN"
     db_line="none (add one later: Manage Projects -> your project -> Add a database)"
+    if [ "$kind" = microservice ] && [ "$(kv_get "$path/.deploy.env" USE_DATABASE)" = yes ]; then db_line="already configured"; fi
     [ "$use_db" = "yes" ] && db_line="$PROV_DB (user $PROV_USER, $(db_engine_label "$PROV_ENGINE"))"
     printf '  Site:        %s://%s\n  Code:        %s\n  Container:   %s (port %s, memory %s)\n  Package mgr: %s\n  Database:    %s\n  Config:      %s/.env  and  %s/.deploy.env\n' \
         "$scheme" "$domain" "$path" "$container" "$port" "$mem" "$pm" "$db_line" "$path" "$path"
@@ -3153,7 +3394,7 @@ menu_project() {
     domain="$(basename "$path")"
     while true; do
         load_project "$path" || return
-        if is_next; then menu_project_next "$path"; return; fi
+        if is_node_project; then menu_project_next "$path"; return; fi
         clear; banner "Project: $domain" "$C_GREEN"
         printf '  Container: %s (%s)   Path: %s\n\n' "$CONTAINER_NAME" "$(container_running "$CONTAINER_NAME" && echo running || echo stopped)" "$APP_PATH"
         echo " 1) Manual deploy (pull + build + composer + migrate + cache)"
@@ -3316,7 +3557,9 @@ deploy_wizard() {
     echo " Project type:"
     echo "  1) Laravel (PHP)"
     echo "  2) Next.js (Node; built with pnpm, npm or yarn)"
+    echo "  3) Node.js Microservice"
     read -r -p "Select [1]: " ptype_choice
+    if [ "$ptype_choice" = "3" ]; then deploy_wizard_nextjs microservice; return; fi
     if [ "$ptype_choice" = "2" ]; then deploy_wizard_nextjs; return; fi
 
     local domain repo branch tag path container mem mem_norm uid gid grp ssl_ok=0 skip_ssl=0 queue_conn c fe fe_default use_db qdefault db_line dp_ok sqlfile node_img="$DEFAULT_NODE_IMAGE"
@@ -3922,6 +4165,7 @@ bk_run_inner() {
         fi
         if [ "$(bk_val INCLUDE_FILES yes)" = "yes" ]; then
             items=()
+            if [ "$(kv_get "$p/.deploy.env" PROJECT_TYPE)" = microservice ] && [ -d "$p/uploads" ]; then items+=(uploads); fi
             for f in .env .deploy.env storage/app; do [ -e "$p/$f" ] && items+=("$f"); done
             for f in "$p"/storage/oauth-*.key; do [ -e "$f" ] && items+=("storage/$(basename "$f")"); done
             if [ "${#items[@]}" -gt 0 ]; then
@@ -4504,10 +4748,10 @@ perf_scan() {
     [ -n "$dev" ] || dev="$(basename "${src:-x}")"
     rota="$(cat "/sys/block/$dev/queue/rotational" 2>/dev/null)"
     case "$rota" in 0) PS_DISK="SSD / NVMe" ;; 1) PS_DISK="HDD (or a virtual disk reported as rotational)" ;; esac
-    PS_LARAVEL=0; PS_NEXT=0; PS_PROJ_MEM_MB=0
+    PS_LARAVEL=0; PS_NEXT=0; PS_MICRO=0; PS_PROJ_MEM_MB=0
     while IFS= read -r p; do
         t="$( . "$p/.deploy.env" 2>/dev/null; echo "${PROJECT_TYPE:-laravel} ${MEM_LIMIT:-512m}" )"
-        if [ "${t%% *}" = "nextjs" ]; then PS_NEXT=$((PS_NEXT+1)); else PS_LARAVEL=$((PS_LARAVEL+1)); fi
+        if [ "${t%% *}" = microservice ]; then PS_MICRO=$((PS_MICRO+1)); elif [ "${t%% *}" = "nextjs" ]; then PS_NEXT=$((PS_NEXT+1)); else PS_LARAVEL=$((PS_LARAVEL+1)); fi
         PS_PROJ_MEM_MB=$(( PS_PROJ_MEM_MB + $(mem_to_mb "$(normalize_mem "${t#* }" 2>/dev/null || echo 512m)") ))
     done < <(find "$PROJECTS_DIR" -mindepth 2 -maxdepth 2 -name .deploy.env -printf '%h\n' 2>/dev/null)
 }
@@ -4543,7 +4787,7 @@ perf_show_scan() {
     printf '  RAM:               %s MB total, %s MB available now\n' "$PS_RAM_MB" "$PS_AVAIL_MB"
     printf '  Swap:              %s MB\n' "$PS_SWAP_MB"
     printf '  Disk type:         %s\n' "$PS_DISK"
-    printf '  Projects:          %s Laravel, %s Next.js (their memory limits add up to %s MB)\n' "$PS_LARAVEL" "$PS_NEXT" "$PS_PROJ_MEM_MB"
+    printf '  Projects:          %s Laravel, %s Next.js, %s microservices (their memory limits add up to %s MB)\n' "$PS_LARAVEL" "$PS_NEXT" "$PS_MICRO" "$PS_PROJ_MEM_MB"
     printf '  Server size:       %s\n' "$PS_TIER"
     section "Suggested settings for this server"
     printf '  %-34s %s\n' "Compression level" "$SG_GZIP   (current: $(perf_val GZIP_LEVEL "not applied"))"
@@ -4746,7 +4990,7 @@ perf_apply_fpm() {
     choose_project || { info "Cancelled."; return 0; }
     local path="$PROJECT_PATH" mem_mb pm max start mins maxs idle cur_pm cur_max
     load_project "$path" || return 1
-    if is_next; then info "This is a Next.js project: PHP-FPM does not apply."; return 0; fi
+    if is_node_project; then info "This is a Node.js project: PHP-FPM does not apply."; return 0; fi
     if ! grep -q 'FPM_PM' "$APP_PATH/docker-compose.prod.yml" 2>/dev/null; then
         warn "This project uses an older template without PHP-FPM tuning."
         explain "Regenerate the project files (main menu 3), copy them into your project, commit and push, then come back."
@@ -4810,7 +5054,7 @@ perf_diagnose() {
         read -r dns conn tls ttfb total code <<< "${out:-0 0 0 0 0 000}"
         pub="$ttfb"
         printf '    public internet:               DNS %.2fs, connect %.2fs, first byte %.2fs, HTTP %s\n' "$dns" "$conn" "$ttfb" "$code"
-        if ! is_next && [ "${USE_DATABASE:-yes}" = "yes" ] && container_running "$CONTAINER_NAME"; then
+        if ! is_node_project && [ "${USE_DATABASE:-yes}" = "yes" ] && container_running "$CONTAINER_NAME"; then
             dbms="$(docker exec -u "$APP_UID:$APP_GID" -w "$APP_PATH" "$CONTAINER_NAME" php -r '$e=@parse_ini_file(".env"); if(!$e||empty($e["DB_HOST"])){echo "unknown";exit;} $t=microtime(true); try{ new PDO((($e["DB_CONNECTION"]??"mysql")=="pgsql"?"pgsql":"mysql").":host=".$e["DB_HOST"].";port=".($e["DB_PORT"]??3306).";dbname=".$e["DB_DATABASE"],$e["DB_USERNAME"],$e["DB_PASSWORD"],[PDO::ATTR_TIMEOUT=>10]); echo round((microtime(true)-$t)*1000);}catch(Throwable $x){echo "error";}' 2>/dev/null)"
             printf '    database connection from the app: %s\n' "$( [[ "$dbms" =~ ^[0-9]+$ ]] && echo "${dbms} ms" || echo "${dbms:-unknown}" )"
         else
@@ -4819,7 +5063,7 @@ perf_diagnose() {
         # interpretation
         if awk -v a="$t1" -v b="$t2" 'BEGIN{exit !(a>1.5 && b<a/2)}'; then
             echo "    -> COLD START: the first request after a quiet moment is slow, the next ones are fast."
-            if is_next; then echo "       Next.js starts instantly once running; check that the container is not being restarted (docker ps)."
+            if is_node_project; then echo "       For Node.js, check that the container is not being restarted (docker ps)."
             else echo "       Laravel: keep PHP workers ready (Performance tuning -> option 4, 'dynamic')."; fi
         elif awk -v a="$t1" -v b="$t2" -v c="$t3" 'BEGIN{exit !(a>1.5 && b>1.5 && c>1.5)}'; then
             echo "    -> EVERY request is slow on the server itself: heavy code, slow database, or too little RAM."
@@ -4914,7 +5158,7 @@ project_overview() {
     printf '  %-22s %s\n' "Database" "$([ "${USE_DATABASE:-yes}" = yes ] && echo "${db:-configured} ($(db_engine_label "${DB_ENGINE:-mariadb}"))" || echo none)"
     printf '  %-22s %s\n' "Shared Redis" "$redis"
     printf '  %-22s %s\n' "Mail domain" "$(kv_get "$env" MAIL_DOMAIN | head -n1 | grep . || echo 'not enabled (menu: Email for this project)')"
-    if ! is_next; then
+    if ! is_node_project; then
         printf '  %-22s %s\n' "PHP-FPM" "$(kv_get "$env" FPM_PM | sed 's/^$/ondemand (default)/'), max workers $(kv_get "$env" FPM_MAX_CHILDREN | sed 's/^$/5 (default)/')"
         printf '  %-22s %s\n' "Frontend build" "${FRONTEND_BUILD:-no}"
     fi
@@ -4925,7 +5169,7 @@ project_set_memory() {
     load_project "$path" || return 1
     section "Memory limit"
     cur="${MEM_LIMIT:-512m}"
-    min=384; is_next && min=256
+    min=384; is_node_project && min=256
     perf_scan
     explain "The container is restarted with the new limit (a few seconds; visitors see the friendly page)." \
             "Current limit: $cur. This server has ${PS_RAM_MB} MB of RAM; all project limits together: ${PS_PROJ_MEM_MB} MB."
@@ -4939,15 +5183,15 @@ project_set_memory() {
     done
     total=$(( PS_PROJ_MEM_MB - $(mem_to_mb "$(normalize_mem "$cur" 2>/dev/null || echo 512m)") + mb ))
     if [ "$total" -gt $(( PS_RAM_MB * 80 / 100 )) ]; then warn "All project limits together would be ${total} MB, more than 80% of this server's RAM (${PS_RAM_MB} MB)."; fi
-    if ! is_next; then
+    if ! is_node_project; then
         fm="$(kv_get "$path/.deploy.env" FPM_MAX_CHILDREN)"
         if [ -n "$fm" ] && [ $(( fm * 50 + 100 )) -gt "$mb" ]; then warn "$fm PHP workers may need about $(( fm * 50 + 100 )) MB: lower them in Performance tuning -> option 4."; fi
     fi
     confirm "Apply $nm now?" y || { info "Cancelled."; return 0; }
     env_set "$path/.deploy.env" MEM_LIMIT "$nm"
-    is_next && env_set "$path/.deploy.env" NODE_HEAP_MB "$(( mb * 70 / 100 ))"
+    is_node_project && env_set "$path/.deploy.env" NODE_HEAP_MB "$(( mb * 70 / 100 ))"
     dc up -d || { err "Could not recreate the container."; return 1; }
-    if is_next; then wait_healthy; else wait_container; fi && ok "Memory limit is now $nm."
+    if is_node_project; then wait_healthy; else wait_container; fi && ok "Memory limit is now $nm."
 }
 
 project_alias_add() {
@@ -5006,11 +5250,13 @@ project_change_domain() {
     local path="$1" old new newpath kind pm tag typed
     load_project "$path" || return 1
     old="$(basename "$path")"; kind="${PROJECT_TYPE:-laravel}"
+    local ci_note="After it finishes you must commit the NEW .gitlab-ci.yml (it contains the folder path), otherwise pipelines will fail."
+    [ "$kind" = microservice ] && ci_note="The generated pipeline finds the new folder automatically."
     section "Change the main domain"
     warn "This renames the project folder, moves nginx and SSL to the new name and restarts the container."
     explain \
         "Before you start: create an A record for the NEW domain pointing to this server." \
-        "After it finishes you must commit the NEW .gitlab-ci.yml (it contains the folder path), otherwise pipelines will fail." \
+        "$ci_note" \
         "Extra domains of this project are cleared; add them again afterwards (including the old domain, if you want it to redirect)."
     while true; do ask "New main domain" "" new; new="${new,,}"; valid_domain "$new" && break; err "Invalid domain."; done
     [ "$new" != "$old" ] || { err "That is the current domain."; return 1; }
@@ -5031,7 +5277,7 @@ project_change_domain() {
     apply_vhost "$new" "$CONTAINER_NAME" http "$kind" || warn "nginx could not be configured for $new yet."
     info "Starting the container from the new folder..."
     dc up -d || { err "The container did not start. Folder is now $newpath; check: docker logs $CONTAINER_NAME"; return 1; }
-    if is_next; then wait_healthy; else wait_container; fi
+    if is_node_project; then wait_healthy; else wait_container; fi
     if [ "$kind" = "laravel" ]; then env_set "$newpath/.env" APP_URL "http://$new"; fi
     if confirm "Issue the SSL certificate for $new now?" y; then
         if ssl_setup "$new" "$CONTAINER_NAME" "$kind" && [ "$kind" = "laravel" ]; then env_set "$newpath/.env" APP_URL "https://$new"; fi
@@ -5039,6 +5285,12 @@ project_change_domain() {
     if [ "$kind" = "laravel" ]; then artisan optimize:clear >/dev/null 2>&1; artisan optimize >/dev/null 2>&1; fi
     if [ -d "$NGINX_DIR/letsencrypt/live/$old" ] && confirm "Delete the SSL certificate of the old domain ($old)?" y; then
         certbot_run delete --cert-name "$old" --non-interactive >/dev/null 2>&1 && ok "Old certificate deleted."
+    fi
+    if [ "$kind" = microservice ]; then
+        ok "The main domain is now $new."
+        next_steps "Update any callbacks or URLs that mention the old domain in .env." \
+            "Re-add the old domain as an extra domain if you want it to redirect (Project settings -> Extra domains)."
+        return 0
     fi
     tag="$(cfg_get RUNNER_TAG || true)"; tag="${tag:-production}"; pm="pnpm"
     grep -q 'yarn install' "$newpath/Dockerfile" 2>/dev/null && pm="yarn"
@@ -5060,7 +5312,9 @@ project_set_upload() {
     while true; do ask "New limit (e.g. 10M, 50M, 200M, 1G)" "$cur" size; size="${size^^}"; [[ "$size" =~ ^[1-9][0-9]*[MG]$ ]] && break; err "Use a number with M or G."; done
     env_set "$path/.deploy.env" UPLOAD_MAX "$size"
     nginx_refresh_project "$path" || return 1
-    if is_next; then
+    if [ "$PROJECT_TYPE" = microservice ]; then
+        ok "nginx now allows $size. Check any body limit in your service too."
+    elif is_node_project; then
         explain "Next.js also has its own body limits inside the app (for example serverActions.bodySizeLimit); nginx now allows $size."
     elif grep -q 'PHP_UPLOAD_MAX' "$path/docker-compose.prod.yml" 2>/dev/null; then
         dc up -d >/dev/null 2>&1 && wait_container && ok "nginx and PHP now allow $size."
@@ -5170,7 +5424,7 @@ project_redis_enable() {
     load_project "$path" || return 1
     container_running "$REDIS_CONTAINER" || { err "The shared Redis is not running. Install it first: Shared Services -> Redis."; return 1; }
     pass="$(redis_pass)"
-    if is_next; then
+    if is_node_project; then
         enc="$(urlencode "$pass")"
         env_set "$path/.env" REDIS_URL "redis://:${enc}@${REDIS_CONTAINER}:6379/0"
         ok "REDIS_URL was added to .env."
@@ -5199,7 +5453,7 @@ project_redis_enable() {
 project_redis_disable() {
     local path="$1" k
     load_project "$path" || return 1
-    if is_next; then env_unset "$path/.env" REDIS_URL; dc up -d --force-recreate >/dev/null 2>&1 && wait_healthy; ok "REDIS_URL removed."; return 0; fi
+    if is_node_project; then env_unset "$path/.env" REDIS_URL; dc up -d --force-recreate >/dev/null 2>&1 && wait_healthy; ok "REDIS_URL removed."; return 0; fi
     for k in CACHE_STORE CACHE_DRIVER; do [ "$(env_get "$path/.env" "$k")" = "redis" ] && env_set "$path/.env" "$k" file; done
     [ "$(env_get "$path/.env" SESSION_DRIVER)" = "redis" ] && env_set "$path/.env" SESSION_DRIVER file
     if [ "$(env_get "$path/.env" QUEUE_CONNECTION)" = "redis" ]; then
@@ -5539,6 +5793,10 @@ sec_files_fix() {
         IFS='|' read -r path mode kind <<<"$e"
         if [ "$kind" = "env" ]; then
             dir="$(dirname "$path")"
+            if [ "$(kv_get "$dir/.deploy.env" PROJECT_TYPE)" = microservice ] && [ "$path" = "$dir/.env" ]; then
+                chown "root:$(kv_get "$dir/.deploy.env" ENV_GID)" "$path" && chmod 640 "$path"
+                continue
+            fi
             uid="$(kv_get "$dir/.deploy.env" APP_UID)"; gid="$(kv_get "$dir/.deploy.env" APP_GID)"
             if [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]]; then chown "$uid:$gid" "$path" 2>/dev/null || true; fi
             chmod o-rwx "$path"
@@ -7456,7 +7714,7 @@ mail_project_connect() {
             *) err "That password does not work for $addr."; return 1 ;;
         esac
     fi
-    if is_next; then
+    if is_node_project; then
         enc_u="$(urlencode "$addr")"; enc_p="$(urlencode "$pass")"
         env_set "$path/.env" SMTP_HOST "$fqdn"
         env_set "$path/.env" SMTP_PORT 587
@@ -7493,7 +7751,7 @@ mail_project_disconnect() {
     local path="$1" k
     load_project "$path" || return 1
     confirm "Remove the SMTP settings from this project's .env?" n || return 0
-    if is_next; then
+    if is_node_project; then
         for k in SMTP_HOST SMTP_PORT SMTP_SECURE SMTP_USER SMTP_PASSWORD SMTP_FROM SMTP_URL; do env_unset "$path/.env" "$k"; done
         dc up -d --force-recreate >/dev/null 2>&1 && wait_healthy
     else
@@ -7511,7 +7769,7 @@ mail_project_show() {
     section "Email of $domain"
     printf '  Mail domain:   %s\n' "${mdom:-not enabled (project domain $domain is the default)}"
     if mail_installed; then fqdn="$(cfg_get MAIL_FQDN)"; printf '  Mail server:   %s (%s)\n' "$fqdn" "$(mail_up && echo running || echo stopped)"; else printf '  Mail server:   not installed\n'; fi
-    if is_next; then
+    if is_node_project; then
         printf '  In .env:       SMTP_HOST=%s  SMTP_USER=%s\n' "$(env_get "$path/.env" SMTP_HOST)" "$(env_get "$path/.env" SMTP_USER)"
     else
         printf '  In .env:       MAIL_MAILER=%s  MAIL_HOST=%s  MAIL_USERNAME=%s\n' "$(env_get "$path/.env" MAIL_MAILER)" "$(env_get "$path/.env" MAIL_HOST)" "$(env_get "$path/.env" MAIL_USERNAME)"
@@ -9674,7 +9932,7 @@ upd_projects_list() {   # -> fills UPD_PROJ (array of paths) and prints the tabl
     for p in "${UPD_PROJ[@]}"; do
         i=$((i+1))
         typ="$( . "$p/.deploy.env" 2>/dev/null; echo "${PROJECT_TYPE:-laravel}" )"
-        if [ "$typ" = "nextjs" ]; then
+        if is_node_project "$typ"; then
             v="$( . "$p/.deploy.env" 2>/dev/null; echo "${NODE_VERSION:-}" )"; [ -n "$v" ] || v="$(dockerfile_node_version "$p")"
             printf '  %-4s %-32s %-8s %-10s %s\n' "$i" "$(basename "$p")" "$typ" "node ${v:-?}" "$(eol_text node "${v%%.*}")"
         else
@@ -9687,7 +9945,7 @@ upd_projects_list() {   # -> fills UPD_PROJ (array of paths) and prints the tabl
 upd_project_change() {   # PATH
     local path="$1" typ old new key conf
     typ="$( . "$path/.deploy.env" 2>/dev/null; echo "${PROJECT_TYPE:-laravel}" )"
-    if [ "$typ" = "nextjs" ]; then key="NODE_VERSION"; else key="PHP_VERSION"; fi
+    if is_node_project "$typ"; then key="NODE_VERSION"; else key="PHP_VERSION"; fi
     if ! dockerfile_has_arg "$path" "$key"; then
         warn "This project's Dockerfile has the version written into it (generated by an older HiDeploy), so it cannot be changed from the server."
         explain "Fix: main menu 3 -> Generate Project Files (choose the version there), copy the new files into your repository, commit and push." \
@@ -9695,8 +9953,9 @@ upd_project_change() {   # PATH
         return 0
     fi
     old="$( . "$path/.deploy.env" 2>/dev/null; eval "echo \"\${$key:-}\"" )"
-    if [ "$typ" = "nextjs" ]; then [ -n "$old" ] || old="$(dockerfile_node_version "$path")"; pick_node "$path" "$old" || return 0; new="$PICK_NODE"
+    if is_node_project "$typ"; then [ -n "$old" ] || old="$(dockerfile_node_version "$path")"; pick_node "$path" "$old" || return 0; new="$PICK_NODE"
     else [ -n "$old" ] || old="$(dockerfile_php_version "$path")"; pick_php "$path" "$old" || return 0; new="$PICK_PHP"; fi
+    if [ "$typ" = microservice ] && [ "${new%%.*}" -lt 22 ]; then err "Choose Node 22 or newer for the runtime .env loader."; return 1; fi
     [ "$new" != "$old" ] || { ok "That is the version already in use."; return 0; }
     warn "Changing the runtime rebuilds the container. Test big jumps (for example PHP 8.3 -> 8.5) on a copy of the project first."
     confirm "Rebuild and deploy $(basename "$path") with $new now?" y || { info "Cancelled."; return 0; }
@@ -9818,7 +10077,7 @@ menu_services() {
 
 usage() {
     cat <<EOF
-HiDeploy $HIDEPLOY_VERSION — deploy Laravel and Next.js projects from GitLab to your own server
+HiDeploy $HIDEPLOY_VERSION — deploy Laravel, Next.js and Node.js microservice projects from GitLab to your own server
 
 Usage:
   sudo hideploy            open the interactive menu

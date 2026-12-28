@@ -1,14 +1,14 @@
 # HiDeploy
 
-**Deploy GitLab-hosted Laravel and Next.js projects to your own server, one command and one menu, as many projects as you like.**
+**Deploy GitLab-hosted Laravel, Next.js and Node.js microservice projects to your own server, one command and one menu, as many projects as you like.**
 
-HiDeploy prepares a fresh Ubuntu server once, then deploys and manages Laravel (PHP) and Next.js (Node) projects from a single interactive menu. After the first deployment, every `git push` to your branch redeploys automatically through GitLab CI.
+HiDeploy prepares a fresh Ubuntu server once, then deploys and manages Laravel (PHP), Next.js (Node) and Node.js microservice projects from a single interactive menu. After the first deployment, every `git push` to your branch redeploys automatically through GitLab CI.
 
 ```
 git push  →  GitLab pipeline  →  build  →  migrate  →  live
 ```
 
-> **Scope:** HiDeploy targets **Laravel (PHP)** and **Next.js (Node)** projects hosted on **GitLab** (it uses GitLab Runner for CI/CD). The tool itself is hosted on GitHub.
+> **Scope:** HiDeploy targets **Laravel (PHP)**, **Next.js (Node)** and **Node.js Microservice** projects hosted on **GitLab** (it uses GitLab Runner for CI/CD). The tool itself is hosted on GitHub.
 
 ---
 
@@ -79,7 +79,7 @@ sudo install -m 755 hideploy.sh /usr/local/bin/hideploy
 
 - An **Ubuntu** server with root access (tested on Ubuntu; Debian should work but is untested)
 - A **domain** whose A record points to the server
-- A **GitLab** repository (SSH URL) containing a Laravel or Next.js project
+- A **GitLab** repository (SSH URL) containing a Laravel, Next.js or Node.js microservice project
 - A GitLab runner token (created in GitLab: *Settings → CI/CD → Runners → New project runner*)
 
 HiDeploy installs Docker, GitLab Runner, nginx and MariaDB for you.
@@ -92,7 +92,7 @@ HiDeploy installs Docker, GitLab Runner, nginx and MariaDB for you.
 1) Prepare Server              →  Docker, GitLab Runner, shared network
 2) Shared Services             →  nginx + MariaDB + SSL auto-renew (+ optional phpMyAdmin)
 3) Generate Project Files      →  Dockerfile, compose, CI for your repository
-4) Deploy New Project          →  the deployment wizard (Laravel or Next.js)
+4) Deploy New Project          →  the deployment wizard (Laravel, Next.js or Node.js Microservice)
 5) Manage Projects             →  deploy, logs, backups, restore, SSL, remove
 6) Backups                     →  automatic, encrypted, copied off the server
 7) Performance tuning          →  nginx, MariaDB, PHP-FPM sized for your server, cold-start diagnosis
@@ -107,7 +107,7 @@ On a brand-new server choose **`1` → `A`** (run everything), then **`2` → `A
 
 ## Deploying a project
 
-Choose **3) Generate Project Files** (pick Laravel or Next.js), copy the four generated files into your project, commit and push them. Then choose **4) Deploy New Project**. For Laravel the wizard handles:
+Choose **3) Generate Project Files** (pick Laravel, Next.js or Node.js Microservice), copy the four generated files into your project, commit and push them. Then choose **4) Deploy New Project**. For Laravel the wizard handles:
 
 1. Domain and DNS check
 2. Repository access (read-only deploy key)
@@ -119,6 +119,8 @@ Choose **3) Generate Project Files** (pick Laravel or Next.js), copy the four ge
 8. Laravel Passport keys (if the project uses it)
 9. Build, Composer, migrations, caches
 10. nginx virtual host and a Let's Encrypt certificate
+
+For a [Node.js Microservice](#nodejs-microservices), choose that type in both menus. The wizard skips database setup and asks for the entry point, memory limit, internal port and Node.js version.
 
 After that, `git push` to the configured branch deploys automatically.
 
@@ -133,6 +135,7 @@ The server uses **one SSH key** for all projects. Add it as a read-only *Deploy 
 | Feature | Where |
 |---|---|
 | Shared nginx + MariaDB, one container per project | Shared Services |
+| **Node.js microservices** (one HTTP container, npm / pnpm / Yarn, no frontend build or database required) | Deploy New Project → Node.js Microservice |
 | **Next.js projects** (standalone build, pnpm / npm / yarn, health-checked deployments) | Deploy New Project → Next.js |
 | **Project settings after deployment:** memory limit, extra domains (`www` etc.), change of the main domain, upload size, shared Redis | Project menu → Project settings |
 | **Performance tuning** sized from a scan of your server (nginx, MariaDB, PHP-FPM) and a first-load diagnosis | Performance tuning |
@@ -222,7 +225,7 @@ Open a project in **Manage Projects** and choose **Project settings**:
 - **Extra domains (`www` and others):** visitors of an extra domain are redirected permanently to the main domain. The SSL certificate is extended to cover the new name, so create its DNS record first. Removing an extra domain stops serving it (the certificate keeps listing the name until its next re-issue, which is harmless).
 - **Change the main domain:** renames the project folder, moves nginx and SSL to the new name and restarts the container. Afterwards **commit the new `.gitlab-ci.yml`** (it contains the folder path; a copy is prepared in `/root/hideploy-templates/<new-domain>`), update `APP_URL` / `NEXT_PUBLIC_*` values, and re-add the old domain as an extra domain if you want it to redirect.
 - **Upload size limit:** nginx and, for Laravel projects with the newest generated files, PHP.
-- **Redis:** *Shared Services → Redis* installs one password-protected Redis for all projects (data on disk, eviction only for keys with an expiry, so queue jobs are never evicted). Each project can then use it: Laravel (cache, sessions and/or queues, with a per-project key prefix) or Next.js (`REDIS_URL` in `.env`). Laravel needs a Redis client: the PHP extension, or `composer require predis/predis` in your project (HiDeploy checks and tells you).
+- **Redis:** *Shared Services → Redis* installs one password-protected Redis for all projects (data on disk, eviction only for keys with an expiry, so queue jobs are never evicted). Each project can then use it: Laravel (cache, sessions and/or queues, with a per-project key prefix) or Next.js and Node.js microservices (`REDIS_URL` in `.env`). Laravel needs a Redis client: the PHP extension, or `composer require predis/predis` in your project (HiDeploy checks and tells you).
 
 Projects deployed with older generated files keep working unchanged; options that need the newest template (PHP upload limit, PHP-FPM tuning) tell you so.
 
@@ -244,6 +247,17 @@ In **Deploy New Project** choose *Next.js*. Each project is one container runnin
 **Database (optional).** Same shared MariaDB, own user per project. HiDeploy writes `DATABASE_URL` (password URL-encoded) plus `DB_HOST`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`; backup, restore and the phpMyAdmin tool work as for Laravel.
 
 **Same safety net.** History, one-step rollback, nightly encrypted backups, SSL and disk cleanup all work for Next.js. While the container restarts, nginx shows the friendly maintenance page; a failed build leaves the previous version running. Memory: a Next.js app needs about 256-512 MB at runtime, and the **build needs about 1 GB** (add swap on small servers).
+
+---
+
+## Node.js microservices
+
+Choose **Node.js Microservice** for a long-running HTTP service that runs directly from JavaScript. Commit `package.json`, the entry point (default `index.js`, for example `src/server.mjs`) and one matching lock file (`package-lock.json`, `pnpm-lock.yaml` or `yarn.lock` for Yarn Classic). Put runtime packages in `dependencies`. The image installs production dependencies and runs Node directly, with no frontend build, migrations, queue or scheduler.
+
+- Listen on `0.0.0.0` using `process.env.PORT` (default **3000**). nginx proxies over `web_network`. The container checks HTTP `/` every five seconds and accepts responses below 500, including 404 for APIs without a root route. nginx shows the maintenance page during restarts.
+- The wizard suggests the newest supported LTS allowed by `engines.node`. Use Node 22 or later. HiDeploy stores `APP_ENTRY`, `APP_PORT`, memory and Node settings in `.deploy.env`. Node loads the read-only `.env` at startup with `--env-file`. Add secrets such as `API_KEY` and `CALLBACK_URL` in the wizard or **Manage Projects → Edit .env** and recreate the container.
+- Keep `.env`, `.deploy.env` and `uploads/` out of git. Nightly file backups include all three. Write uploads to `/app/uploads`. Database dumps start only after **Add a database**. Redis uses `REDIS_URL`.
+- CI finds one checkout per GitLab host, project path and branch, builds locally with Docker Compose and records deployment history for rollback. The runner writes notification events to the spool. Only the container receives the extra `hideploy-env` group for reading the root-owned `.env`. **Use trusted pipelines only.** Docker access gives the shell runner root-equivalent privileges, so file permissions alone cannot isolate secrets from malicious jobs.
 
 ---
 
