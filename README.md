@@ -128,6 +128,14 @@ For a [Node.js Microservice](#nodejs-microservices), choose that type in both me
 
 After that, `git push` to the configured branch deploys automatically.
 
+### Checking the server IP
+
+HiDeploy compares all IPv4 answers for the domain with public addresses on the server. On hosts with only private addresses, it tries external IP lookup services. If detection fails, enter the public IPv4 shown by your hosting provider when prompted. To override detection for one session (for example behind NAT), run `sudo HIDEPLOY_PUBLIC_IP=<public-ip> hideploy`, replacing `<public-ip>` with your address. The wizard still checks the DNS answers against that address.
+
+### Continuing after server setup
+
+If you have completed menus 1 and 2, leave your shared services in place. After upgrading HiDeploy, reopen the menu and use **3) Generate Project Files**. If you generated files with an older version, compare the new files with your repository, keep any customizations and commit the changes before **4) Deploy New Project**. The new Compose templates refresh base images during builds. For pnpm and Yarn on Node 25+, the Next.js Dockerfile and Laravel CI script install Corepack when missing. Updating HiDeploy leaves files in Git untouched.
+
 ### Deploy key for several projects
 
 The server uses **one SSH key** for all projects. Add it as a read-only *Deploy key* to the **first** project. For the next projects GitLab says *"Fingerprint has already been taken"*; do not add it again. Open *Settings → Repository → Deploy keys → Privately accessible deploy keys* and click **Enable**.
@@ -370,7 +378,7 @@ Both can run side by side. The choice is fixed per project (data is not moved be
 - Every project gets its own database, its own user and password; **other projects' users cannot even connect** to it.
 - Restoring a MySQL dump into a PostgreSQL project (or the other way round) is refused with a clear message. A PostgreSQL import is all-or-nothing (one transaction), and ownership is handed to the project's user afterwards.
 - **Laravel** needs the `pdo_pgsql` PHP extension. New Dockerfiles include it. For an older project, regenerate the files (main menu 3), copy the new Dockerfile into the repository and push; HiDeploy warns you when it is missing.
-- New installs suggest PostgreSQL 18 (`postgres:18-bookworm`); you can pick another version. Servers installed by an older HiDeploy keep their image. A **major upgrade** (for example 17 to 18) is the guided procedure in main menu 11 -> *Upgrade to a NEWER version line*. Note: PostgreSQL 18 images keep data in a per-version folder, so the volume is mounted at `/var/lib/postgresql` (the old `/var/lib/postgresql/data` mount makes 18 fail). HiDeploy handles this for you. There is no web admin for PostgreSQL yet (phpMyAdmin stays MariaDB-only).
+- New installs suggest the newest supported PostgreSQL line with a Bookworm image (offline default `postgres:19-bookworm`). You can pick another version. Servers installed by an older HiDeploy keep their image. A **major upgrade** (for example 17 to 18) is the guided procedure in main menu 11 -> *Upgrade to a NEWER version line*. Note: PostgreSQL 18+ images keep data in a per-version folder, so the volume is mounted at `/var/lib/postgresql` (the old `/var/lib/postgresql/data` mount makes 18 fail). HiDeploy handles this for you. There is no web admin for PostgreSQL yet (phpMyAdmin stays MariaDB-only).
 
 ---
 
@@ -454,18 +462,20 @@ Each backup contains, per run: one file per project database, the project files 
 
 ## Updates and versions (main menu 11)
 
-**Choosing versions.** Whenever HiDeploy installs something it shows a short list with a suggestion and the reason, and asks you.
+**Choosing versions.** HiDeploy uses [Docker Official Images](https://github.com/docker-library/official-images/tree/master/library), upstream GitHub releases and [endoflife.date](https://endoflife.date/docs/api/v1/) for release and support information. With Python 3 available, public metadata is cached per component for 24 hours under `/var/cache/hideploy/versions`. Option 1 forces a refresh and downloads pending shared service images. When a source is unreachable, HiDeploy reports it and uses its last saved data or the built-in suggestions. Image downloads and builds still require registry access.
 
-| Component | Suggested for new installs | Notes |
+| Component | Suggested for new installs | Selection |
 |---|---|---|
-| PHP (Laravel projects) | newest that your `composer.json` allows | Laravel 10 is capped at 8.3 and Laravel 11 at 8.4 (their tested range). From PHP 8.5 OPcache is built in, so the Dockerfile only installs it for older versions. |
-| Node.js (frontend builds, Next.js) | newest LTS that `engines.node` allows | 26, 24, 22 are offered. |
-| MariaDB | 12.3 (LTS) | 11.8 and 10.11 are offered. Rolling lines are not suggested for servers. |
-| PostgreSQL | 18 | 17 and 16 are offered; the Debian base (`bookworm`) is pinned. |
-| Redis | 8 | 7 is offered. |
-| nginx | `stable-alpine` | `mainline-alpine` is offered. |
+| PHP | Newest compatible PHP-FPM Alpine image | Checks `require.php` and the tested Laravel range (10 through 13 cap PHP at 8.3, 8.4, 8.5 and 8.6 respectively). |
+| Node.js | Newest compatible LTS Alpine image | Checks `engines.node` for Next.js, microservices and Laravel frontend builds. |
+| MariaDB | Newest LTS | Rolling versions are excluded from suggestions. |
+| PostgreSQL | Newest supported Bookworm image | Keeps the Debian variant during guided upgrades. |
+| Redis | Newest stable Alpine series | Existing services keep their configured major version. |
+| nginx | `stable-alpine` | `mainline-alpine` is also available. |
 
-You can also type any other version. The tag is checked on the registry (`docker manifest inspect`) before it is used. The suggestions and support dates were checked on 2026-11-08 (constant `CATALOG_CHECKED`); the version list is only a suggestion, never a limit.
+Menu 3 asks for project constraints because the source is still on your computer. Menu 4 reads the cloned manifests. Suggestions cover common version ranges, including comparisons, wildcards, caret, tilde and alternatives. They do not resolve the full dependency tree. When no version matches, select a tag manually or cancel. HiDeploy checks the local image or registry before use.
+
+**Host packages and tools (11 → 8).** See installed Docker, Compose and GitLab Runner packages alongside APT candidates. Review the simulated upgrade and confirm one package at a time. Docker and Runner upgrades can interrupt sites and jobs. You can also refresh the Certbot and rclone images for their next run. Host packages and these utilities are separate from shared service updates.
 
 **The installed compose file is the source of truth.** An existing server keeps exactly the images it runs, and every later rewrite (performance tuning, Brotli) keeps them too. Nothing is upgraded behind your back.
 
@@ -473,7 +483,7 @@ You can also type any other version. The tag is checked on the registry (`docker
 
 **Upgrading to a newer version line** (MariaDB, PostgreSQL, Redis) changes the data format, so it is a separate guided procedure: verified dump, **new data volume**, restore, table-count comparison, and automatic return to the old version on any problem. The old volume stays until you delete it (*Remove old data from a major upgrade*). Sites that use the database are offline while it runs. MariaDB: databases and users of HiDeploy projects are re-created from the projects' `.env`; databases that no project uses keep their data but not their users.
 
-**Projects.** *Projects* shows the PHP / Node version of every project with its support date, and changes it (rebuild + deploy, with automatic return to the old version if the deployment fails). This works for Dockerfiles generated by this version (they have `ARG PHP_VERSION` / `ARG NODE_VERSION`); older generated files have the version written inside, so regenerate them (main menu 3), commit, and from then on the version is a server-side setting.
+**Projects.** *Projects* shows running, configured and suggested PHP / Node versions with the support date. Select a project to change its runtime (rebuild + deploy, with automatic return to the old version if the deployment fails). This works for Dockerfiles generated by this version (they have `ARG PHP_VERSION` / `ARG NODE_VERSION`); older generated files have the version written inside, so regenerate them (main menu 3), commit, and from then on the version is a server-side setting.
 
 The main screen shows a reminder when updates were not checked for 90 days.
 

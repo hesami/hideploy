@@ -113,7 +113,7 @@ TG_API_BASE="https://api.telegram.org"
 # PostgreSQL (optional second database server, chosen per project)
 PG_DIR="$INFRA_DIR/postgres"
 PG_CONTAINER="global-postgres"
-POSTGRES_IMAGE="postgres:18-bookworm"      # default for NEW installs; a major upgrade (17 -> 18) is a guided dump and restore: main menu 11
+POSTGRES_IMAGE="postgres:19-bookworm"      # default for NEW installs; a major upgrade (17 -> 18) is a guided dump and restore: main menu 11
 
 # Brotli (optional: nginx image with the Brotli modules, built from source on this server)
 NGINX_BROTLI_DIR="$NGINX_DIR/brotli-build"
@@ -860,7 +860,7 @@ networks:
   ${NETWORK}:
     external: true
 EOF
-    if docker compose -f "$NGINX_DIR/docker-compose.yml" up -d && container_running "$NGINX_CONTAINER"; then
+    if docker compose -f "$NGINX_DIR/docker-compose.yml" up -d --pull always && container_running "$NGINX_CONTAINER"; then
         ok "nginx is running."
         explain "Config folder: $NGINX_DIR/conf.d   (one .conf file per domain, managed by this script)"
         next_steps "Install MariaDB (Shared Services → Install MariaDB)."
@@ -929,7 +929,7 @@ networks:
 volumes:
   mariadb_data:
 EOF
-    docker compose -f "$DB_DIR/docker-compose.yml" up -d || { err "MariaDB failed to start."; return 1; }
+    docker compose -f "$DB_DIR/docker-compose.yml" up -d --pull always || { err "MariaDB failed to start."; return 1; }
     info "Waiting for MariaDB to become healthy..."
     local i status
     for i in $(seq 1 40); do
@@ -1108,6 +1108,7 @@ tpl_compose() {
 services:
   app:
     build:
+      pull: true
       context: .
       dockerfile: Dockerfile
       args:
@@ -1147,7 +1148,7 @@ tpl_dockerignore() { printf '# The image contains no project code, so send nothi
 # It expects APP_PATH, APP_UID, APP_GID, FRONTEND_BUILD and (optionally) NODE_IMAGE in the environment,
 # and the current directory to be the project folder. Package manager is detected from the lock file.
 tpl_frontend_snippet() {
-    cat <<'EOF'
+    sed "s/__FRONTEND_NODE__/$DEFAULT_NODE_VERSION/g" <<'EOF'
 if [ "${FRONTEND_BUILD:-no}" = "yes" ]; then
   echo "==> Building frontend assets (temporary Node container)"
   if   [ -f pnpm-lock.yaml ];    then PM_INSTALL="pnpm install --frozen-lockfile";        PM_BUILD="pnpm run build"
@@ -1155,11 +1156,19 @@ if [ "${FRONTEND_BUILD:-no}" = "yes" ]; then
   elif [ -f package-lock.json ]; then PM_INSTALL="npm ci --no-audit --no-fund";           PM_BUILD="npm run build"
   else                                PM_INSTALL="npm install --no-audit --no-fund";      PM_BUILD="npm run build"
   fi
-  docker run --rm --user "$APP_UID:$APP_GID" \
+  docker run --rm --pull=always --user "$APP_UID:$APP_GID" \
     -e HOME=/tmp -e CI=true -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     -e NPM_CONFIG_UPDATE_NOTIFIER=false -e npm_config_store_dir=/tmp/.pnpm-store \
-    -v "$APP_PATH:/app" -w /app "${NODE_IMAGE:-node:26-alpine}" \
-    sh -c "mkdir -p /tmp/bin && (corepack enable --install-directory /tmp/bin 2>/dev/null || true); export PATH=/tmp/bin:\$PATH; $PM_INSTALL && $PM_BUILD && rm -rf node_modules"
+    -v "$APP_PATH:/app" -w /app "${NODE_IMAGE:-node:__FRONTEND_NODE__-alpine}" \
+    sh -ec '
+      export PATH="/tmp/bin:$PATH"
+      if [ -f pnpm-lock.yaml ] || [ -f yarn.lock ]; then
+        mkdir -p /tmp/bin
+        command -v corepack >/dev/null || npm install --prefix /tmp -g corepack
+        corepack enable --install-directory /tmp/bin
+      fi
+      sh -c "$1" && sh -c "$2" && rm -rf node_modules
+    ' sh "$PM_INSTALL" "$PM_BUILD"
   [ -f public/build/manifest.json ] || echo "WARNING: public/build/manifest.json was not created (check your Vite config)."
 fi
 EOF
@@ -1329,6 +1338,9 @@ validate_project_files() {
         grep -q '.deploy.env' "$dir/.gitlab-ci.yml"                || { err ".gitlab-ci.yml: should load .deploy.env on the server."; problems=$((problems+1)); }
         grep -q "$PROJECTS_DIR/$domain" "$dir/.gitlab-ci.yml"      || warn ".gitlab-ci.yml: DEPLOY_PATH is not '$PROJECTS_DIR/$domain'."
         grep -q 'chmod -R 777' "$dir/.gitlab-ci.yml"               && warn ".gitlab-ci.yml contains 'chmod -R 777' — not needed with this setup."
+        if grep -q 'corepack enable --install-directory .*|| true' "$dir/.gitlab-ci.yml" && { [ -f "$dir/pnpm-lock.yaml" ] || [ -f "$dir/yarn.lock" ]; }; then
+            warn "This CI file expects bundled Corepack. For Node 25+, regenerate .gitlab-ci.yml with menu 3 and commit it before enabling frontend builds."
+        fi
         grep -q 'FRONTEND_BUILD' "$dir/.gitlab-ci.yml"            || warn ".gitlab-ci.yml is an older version (no frontend-build / optional-database support). Regenerate it: main menu 3)."
     fi
     return "$problems"
@@ -1336,6 +1348,7 @@ validate_project_files() {
 
 menu_generate_files() {
     clear; banner "3) Generate Project Files" "$C_YELLOW"
+    catalog_load
     explain \
         "Creates the 4 standard files that must live INSIDE your project (and be committed to git):" \
         "  Dockerfile, docker-compose.prod.yml, .dockerignore, .gitlab-ci.yml" \
@@ -1383,7 +1396,7 @@ menu_generate_files() {
     echo ""
     generate_project_files "$outdir" "$domain" "$branch" "$tag" yes "$ptype" "$pm"
     GEN_PHP=""; GEN_NODE=""
-    local ip; ip="$(curl -4fsS --max-time 4 https://api.ipify.org 2>/dev/null || echo 'SERVER_IP')"
+    local ip; ip="$(server_ip || echo SERVER_IP)"
     echo ""
     ok "Files are in: $outdir"
     info "Copy them into your project on YOUR computer (run this on your computer, inside the project folder):"
@@ -1512,18 +1525,83 @@ apply_vhost() {
     return 1
 }
 
-server_ip() { curl -4fsS --max-time 5 https://api.ipify.org 2>/dev/null || curl -4fsS --max-time 5 https://ifconfig.me 2>/dev/null; }
+# Ignore private, shared, documentation and other non-public IPv4 addresses.
+public_ipv4() {
+    local a b c d
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    IFS=. read -r a b c d <<<"$1"
+    (( a > 0 && a < 224 && b < 256 && c < 256 && d < 256 )) || return 1
+    case "$a.$b.$c" in
+        10.*|127.*|169.254.*|192.168.*|192.0.0|192.0.2|192.88.99|198.18.*|198.19.*|198.51.100|203.0.113) return 1 ;;
+    esac
+    (( !(a == 172 && b >= 16 && b <= 31) && !(a == 100 && b >= 64 && b <= 127) ))
+}
+
+local_public_ipv4() {
+    local records="${1:-}" addr first="" addresses
+    if ! addresses="$(ip -o -4 addr show up scope global 2>/dev/null | awk '$3 == "inet" {split($4, ip, "/"); print ip[1]}')"; then
+        addresses="$(hostname -I 2>/dev/null | tr ' ' '\n')" || return 1
+    fi
+    # Match any public interface, even when the outbound route uses a different IP.
+    while read -r addr; do
+        public_ipv4 "$addr" || continue
+        if [[ " $records " == *" $addr "* ]]; then echo "$addr"; return 0; fi
+        [ -n "$first" ] || first="$addr"
+    done <<<"$addresses"
+    [ -n "$first" ] || return 1
+    echo "$first"
+}
+
+server_ip() {
+    local addr url
+    if [ -n "${HIDEPLOY_PUBLIC_IP:-}" ]; then
+        public_ipv4 "$HIDEPLOY_PUBLIC_IP" || return 1
+        echo "$HIDEPLOY_PUBLIC_IP"; return 0
+    fi
+    local_public_ipv4 "${1:-}" && return 0
+
+    # NAT hosts may only have private addresses. Never accept an HTML error page.
+    for url in https://api.ipify.org https://ifconfig.me/ip; do
+        addr="$(curl -4fsS --connect-timeout 2 --max-time 4 "$url" 2>/dev/null)" || continue
+        addr="${addr%$'\r'}"
+        public_ipv4 "$addr" && { echo "$addr"; return 0; }
+    done
+    return 1
+}
 
 dns_check() {
-    local domain="$1" dns_ip my_ip
-    dns_ip="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1; exit}')"
-    my_ip="$(server_ip)"
-    printf '  Domain %s resolves to: %s\n  This server public IP:  %s\n' "$domain" "${dns_ip:-<nothing>}" "${my_ip:-<unknown>}"
-    [ -n "$dns_ip" ] && [ -n "$my_ip" ] && [ "$dns_ip" = "$my_ip" ]
+    local domain="$1" records my_ip
+    records="$(getent ahostsv4 "$domain" 2>/dev/null | awk '!seen[$1]++ {print $1}' | paste -sd ' ' -)" || records=""
+    printf '  Domain %s resolves to: %s\n' "$domain" "${records:-<nothing>}"
+    if [ -z "$records" ]; then
+        warn "No IPv4 address resolved for $domain. Check the A record and the server's DNS resolver."
+        return 1
+    fi
+    my_ip="$(server_ip "$records")" || my_ip=""
+    if [ -z "$my_ip" ]; then
+        warn "Could not detect this server's public IPv4 address. The DNS match is unverified."
+        while [ -t 0 ]; do
+            ask "Server public IPv4 from your provider (Enter to skip verification)" "" my_ip
+            [ -n "$my_ip" ] || break
+            public_ipv4 "$my_ip" || { err "Invalid public IPv4 address."; continue; }
+            HIDEPLOY_PUBLIC_IP="$my_ip"
+            break
+        done
+        [ -n "$my_ip" ] || return 1
+    fi
+    printf '  This server public IP:  %s\n' "$my_ip"
+    if [[ " $records " != *" $my_ip "* ]]; then
+        warn "No IPv4 record for $domain matches $my_ip. Check the A record, proxy or NAT settings."
+        return 1
+    fi
+    if [[ "$records" = *" "* ]]; then warn "Multiple addresses found. Make sure each serves the same certificate challenge."; fi
+    return 0
 }
 
 certbot_run() {
-    docker run --rm \
+    local -a opts=()
+    [ "${1:-}" = certonly ] && opts+=(--pull=always)
+    docker run --rm "${opts[@]}" \
         -v "$NGINX_DIR/letsencrypt:/etc/letsencrypt" \
         -v "$NGINX_DIR/certbot-www:/var/www/certbot" \
         "$CERTBOT_IMAGE" "$@"
@@ -1546,7 +1624,7 @@ ssl_setup() {
     container_running "$NGINX_CONTAINER" || { err "nginx container is not running."; return 1; }
     [ -f "$NGINX_DIR/conf.d/$domain.conf" ] || apply_vhost "$domain" "$container" http "$kind" || return 1
     if ! dns_check "$domain"; then
-        warn "DNS does not point to this server. If you use Cloudflare, switch the record to 'DNS only' (grey cloud) while issuing."
+        info "If you use Cloudflare, check whether the record is proxied."
         confirm "Try anyway?" n || return 1
     fi
     ask "Email for expiry notices" "$(cfg_get ADMIN_EMAIL || true)" email
@@ -1796,8 +1874,7 @@ pma_setup() {
     fi
     explain "Create an A record for $domain pointing to this server first."
     if ! dns_check "$domain"; then
-        warn "DNS does not point to this server yet."
-        confirm "Continue anyway? (the certificate will fail until DNS is correct)" n || return 1
+        confirm "Continue anyway? Certificate issuance may fail." n || return 1
     fi
     pma_ask_auth "admin"
     pma_ask_ips
@@ -1805,7 +1882,7 @@ pma_setup() {
     pma_write_auth "$PMA_NEW_USER" "$PMA_NEW_PASS" || { err "Could not create the password file."; return 1; }
     cfg_set PMA_DOMAIN "$domain"
     info "Starting the phpMyAdmin container (first start downloads the image)..."
-    pma_dc up -d || { err "Could not start phpMyAdmin."; return 1; }
+    pma_dc up -d --pull always || { err "Could not start phpMyAdmin."; return 1; }
     apply_vhost "$domain" "$PMA_CONTAINER" http pma || return 1
     if ssl_setup "$domain" "$PMA_CONTAINER" pma; then
         echo ""; banner "phpMyAdmin is ready" "$C_BLUE"
@@ -2546,9 +2623,9 @@ detect_pm() {
 tpl_next_dockerfile() {
     local pm="${1:-pnpm}" setup lock install build cache
     case "$pm" in
-        pnpm) setup=$'ENV PNPM_HOME=/pnpm\nENV PATH=$PNPM_HOME:$PATH\nENV npm_config_store_dir=/pnpm/store\nRUN corepack enable'
+        pnpm) setup=$'ENV PNPM_HOME=/pnpm\nENV PATH=$PNPM_HOME:$PATH\nENV npm_config_store_dir=/pnpm/store\nRUN (command -v corepack || npm install -g corepack) && corepack enable'
               lock="pnpm-lock.yaml* .npmrc*"; install="pnpm install --frozen-lockfile"; build="pnpm run build"; cache="/pnpm/store" ;;
-        yarn) setup="RUN corepack enable"
+        yarn) setup="RUN (command -v corepack || npm install -g corepack) && corepack enable"
               lock="yarn.lock* .yarnrc* .yarnrc.yml*"; install="yarn install --frozen-lockfile"; build="yarn build"; cache="/usr/local/share/.cache/yarn" ;;
         *)    pm="npm"; setup="# npm comes with the Node image"
               lock="package-lock.json* .npmrc*"; install="npm ci --no-audit --no-fund"; build="npm run build"; cache="/root/.npm" ;;
@@ -2562,7 +2639,7 @@ tpl_next_dockerfile() {
 ARG NODE_VERSION=__NODE_VERSION__
 FROM node:\${NODE_VERSION}-alpine AS base
 ENV NEXT_TELEMETRY_DISABLED=1 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-RUN apk add --no-cache libc6-compat
+RUN apk add --no-cache gcompat
 WORKDIR /app
 
 # 1) dependencies (cached between builds)
@@ -2582,7 +2659,7 @@ RUN ${build}
 # 3) small runtime image
 FROM node:\${NODE_VERSION}-alpine AS runner
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0
-RUN apk add --no-cache libc6-compat \\
+RUN apk add --no-cache gcompat \\
     && addgroup -S -g 1001 nodejs && adduser -S -u 1001 -G nodejs nextjs
 WORKDIR /app
 COPY --from=build --chown=nextjs:nodejs /app/.next/standalone ./
@@ -2601,6 +2678,7 @@ tpl_next_compose() {
 services:
   app:
     build:
+      pull: true
       context: .
       args:
         NODE_VERSION: ${NODE_VERSION:-__NODE_VERSION__}
@@ -2626,6 +2704,7 @@ EOF
 services:
   app:
     build:
+      pull: true
       context: .
       dockerfile: Dockerfile
       args:
@@ -2822,6 +2901,9 @@ validate_next_files() {
         if [ "$kind" = microservice ]; then
             grep -q 'ARG APP_PORT' "$dir/Dockerfile" || { err "Dockerfile: missing ARG APP_PORT."; problems=$((problems+1)); }
         else
+            if grep -qx 'RUN corepack enable' "$dir/Dockerfile" && ! grep -q 'npm install .*corepack' "$dir/Dockerfile"; then
+                warn "This Dockerfile expects bundled Corepack. For Node 25+, regenerate the Dockerfile with menu 3 and commit it before building."
+            fi
             grep -q '.next/standalone' "$dir/Dockerfile"            || { err "Dockerfile: it must copy .next/standalone (Next.js standalone output)."; problems=$((problems+1)); }
         fi
         pm_df="npm"
@@ -3042,11 +3124,9 @@ deploy_wizard_nextjs() {
     section "Step 2/10 · DNS check"
     explain "The domain's A record must point to this server before an SSL certificate can be issued."
     if dns_check "$domain"; then
-        ok "DNS is correct."
+        ok "The domain resolves to this server."
     else
-        warn "DNS does not point to this server yet."
-        explain "Fix it at your DNS provider (A record -> this server's IP). DNS changes can take a few minutes."
-        if ! confirm "Continue now and set up SSL later?" n; then info "Stopped. Re-run this wizard after DNS is ready."; pause; return; fi
+        if ! confirm "Continue now and set up SSL later?" n; then info "Stopped. Re-run the wizard after checking the server IP and DNS."; pause; return; fi
         skip_ssl=1
     fi
 
@@ -3146,7 +3226,7 @@ deploy_wizard_nextjs() {
             while true; do ask "Port the app listens on inside the container" "3000" port; [[ "$port" =~ ^[0-9]{2,5}$ ]] && break; err "Invalid port."; done
             PICK_NODE="$(dockerfile_node_version "$path")"
             if dockerfile_has_arg "$path" NODE_VERSION; then
-                pick_node "$path" "$PICK_NODE" || { info "Stopped."; pause; return; }
+                pick_node "$path" "" || { info "Stopped."; pause; return; }
             else
                 PICK_NODE="${PICK_NODE:-$DEFAULT_NODE_VERSION}"
                 info "Node version: the Dockerfile in your repository builds Node $PICK_NODE (written into the file; to choose another one use main menu 3, then commit)."
@@ -3553,6 +3633,7 @@ deploy_wizard() {
     echo ""
     require_stack || { pause; return; }
 
+    catalog_load
     local ptype_choice
     echo " Project type:"
     echo "  1) Laravel (PHP)"
@@ -3574,11 +3655,9 @@ deploy_wizard() {
     section "Step 2/11 · DNS check"
     explain "The domain's A record must point to this server before an SSL certificate can be issued."
     if dns_check "$domain"; then
-        ok "DNS is correct."
+        ok "The domain resolves to this server."
     else
-        warn "DNS does not point to this server yet."
-        explain "Fix it at your DNS provider (A record → this server's IP). DNS changes can take a few minutes."
-        if ! confirm "Continue now and set up SSL later?" n; then info "Stopped. Re-run this wizard after DNS is ready."; pause; return; fi
+        if ! confirm "Continue now and set up SSL later?" n; then info "Stopped. Re-run the wizard after checking the server IP and DNS."; pause; return; fi
         skip_ssl=1
     fi
 
@@ -3648,14 +3727,15 @@ deploy_wizard() {
     # Runtime versions: suggested from composer.json / package.json, you decide
     PICK_PHP="$(dockerfile_php_version "$path")"
     if dockerfile_has_arg "$path" PHP_VERSION; then
-        pick_php "$path" "$PICK_PHP" || { info "Stopped."; pause; return; }
+        pick_php "$path" "" || { info "Stopped."; pause; return; }
     else
         PICK_PHP="${PICK_PHP:-$DEFAULT_PHP_VERSION}"
         info "PHP version: the Dockerfile in your repository builds PHP $PICK_PHP (written into the file; to choose another one use main menu 3, then commit)."
         check_php_fit "$path" || true
     fi
     if [ "$fe" = "yes" ]; then
-        if pick_node "$path" ""; then node_img="node:${PICK_NODE}-alpine"; fi
+        pick_node "$path" "" || { info "Stopped."; pause; return; }
+        node_img="node:${PICK_NODE}-alpine"
     fi
     ask "GitLab runner tag used in .gitlab-ci.yml" "$(cfg_get RUNNER_TAG || true)" tag
     tag="${tag:-production}"; cfg_set RUNNER_TAG "$tag"
@@ -5210,7 +5290,7 @@ project_alias_add() {
     [[ " $list " != *" $alias "* ]] || { err "$alias is already added."; return 1; }
     [ ! -f "$NGINX_DIR/conf.d/$alias.conf" ] || { err "$alias is already used by another site on this server."; return 1; }
     explain "Create an A record for $alias pointing to this server first."
-    if ! dns_check "$alias"; then warn "DNS for $alias does not point to this server yet."; confirm "Continue anyway? (the certificate will fail until DNS is correct)" n || return 1; fi
+    if ! dns_check "$alias"; then confirm "Continue anyway? Certificate issuance may fail." n || return 1; fi
     list="${list:+$list }$alias"
     if [ -d "$NGINX_DIR/letsencrypt/live/$domain" ]; then
         email="$(cfg_get ADMIN_EMAIL || true)"
@@ -5262,7 +5342,7 @@ project_change_domain() {
     [ "$new" != "$old" ] || { err "That is the current domain."; return 1; }
     newpath="$PROJECTS_DIR/$new"
     { [ ! -e "$newpath" ] && [ ! -f "$NGINX_DIR/conf.d/$new.conf" ]; } || { err "$new is already used on this server."; return 1; }
-    if ! dns_check "$new"; then warn "DNS for $new does not point to this server yet."; confirm "Continue anyway? (SSL will fail until DNS is correct)" n || return 1; fi
+    if ! dns_check "$new"; then confirm "Continue anyway? Certificate issuance may fail." n || return 1; fi
     read -r -p "${C_RED}Type the NEW domain to confirm ($new): ${C_RESET}" typed
     [ "$typed" = "$new" ] || { info "Cancelled."; return 0; }
     if [ "${USE_DATABASE:-yes}" = "yes" ] && confirm "Back up the database first (recommended)?" y; then project_backup "$path" || { err "Backup failed; cancelled."; return 1; }; fi
@@ -5379,7 +5459,7 @@ networks:
 volumes:
   redis_data:
 EOF
-    docker compose -f "$REDIS_DIR/docker-compose.yml" up -d || { err "Redis failed to start."; return 1; }
+    docker compose -f "$REDIS_DIR/docker-compose.yml" up -d --pull always || { err "Redis failed to start."; return 1; }
     for i in $(seq 1 20); do
         status="$(docker inspect -f '{{.State.Health.Status}}' "$REDIS_CONTAINER" 2>/dev/null)"
         [ "$status" = "healthy" ] && break
@@ -6421,7 +6501,7 @@ sec_ssh_harden() {
     sec_session_info
     ports="$(sec_ssh_ports)"; port="${SEC_SESSION_PORT:-${ports%% *}}"; port="${port:-22}"
     target="${users%% *}"
-    ip="${SEC_SERVER_IP:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
+    ip="${SEC_SERVER_IP:-$(local_public_ipv4 || hostname -I 2>/dev/null | awk '{print $1}')}"
     echo ""
     local logins; logins="$(sec_ssh_key_logins || true)"
     if [ -n "$logins" ]; then
@@ -7059,7 +7139,6 @@ mail_install() {
     done
     explain "" "Create an A record  $fqdn  ->  this server's IP first (and NO AAAA record)."
     if ! dns_check "$fqdn"; then
-        warn "DNS does not point to this server yet; the certificate cannot be issued until it does."
         confirm "Try anyway?" n || return 0
     fi
 
@@ -7081,7 +7160,7 @@ mail_install() {
     mail_write_fail2ban
     chmod 700 "$MAIL_DIR/config" "$MAIL_DIR/data" 2>/dev/null || true
     info "Starting the mail server (the first start downloads the image, about 1-2 minutes)..."
-    if ! mail_dc up -d; then err "The mail server could not be started."; cfg_unset MAIL_FQDN; return 1; fi
+    if ! mail_dc up -d --pull always; then err "The mail server could not be started."; cfg_unset MAIL_FQDN; return 1; fi
     if mail_wait_ready; then ok "The mail server is running."
     else warn "It is still starting. Check in a minute: docker logs $MAIL_CONTAINER"; fi
     mail_fw_open
@@ -7564,8 +7643,7 @@ mailweb_setup() {
     fi
     explain "Create an A record for $domain pointing to this server first."
     if ! dns_check "$domain"; then
-        warn "DNS does not point to this server yet."
-        confirm "Continue anyway? (the certificate will fail until DNS is correct)" n || return 1
+        confirm "Continue anyway? Certificate issuance may fail." n || return 1
     fi
     mailweb_ask_auth "admin"
     mailweb_ask_ips
@@ -7574,7 +7652,7 @@ mailweb_setup() {
     else rm -f "$MAILWEB_HTPASSWD"; fi
     cfg_set MAILWEB_DOMAIN "$domain"
     info "Starting the webmail container (the first start downloads the image)..."
-    mailweb_dc up -d || { err "Could not start the webmail."; return 1; }
+    mailweb_dc up -d --pull always || { err "Could not start the webmail."; return 1; }
     apply_vhost "$domain" "$MAILWEB_CONTAINER" http mailweb || return 1
     if ssl_setup "$domain" "$MAILWEB_CONTAINER" mailweb; then
         echo ""; banner "Webmail is ready" "$C_BLUE"
@@ -8786,7 +8864,7 @@ step_postgres_install() {
     # (mounting /var/lib/postgresql/data, the old way, makes version 18 fail; mounting the new way on 17 without PGDATA loses data).
     pg_write_compose "$POSTGRES_IMAGE" "postgres_data" || { err "Could not write the compose file (unknown version in '$POSTGRES_IMAGE')."; return 1; }
     info "Starting PostgreSQL (the first start downloads the image, about 1 minute)..."
-    docker compose -f "$PG_DIR/docker-compose.yml" up -d || { err "PostgreSQL failed to start."; return 1; }
+    docker compose -f "$PG_DIR/docker-compose.yml" up -d --pull always || { err "PostgreSQL failed to start."; return 1; }
     info "Waiting for PostgreSQL to become healthy..."
     for i in $(seq 1 40); do
         status="$(docker inspect -f '{{.State.Health.Status}}' "$PG_CONTAINER" 2>/dev/null)"
@@ -9122,14 +9200,167 @@ menu_brotli() {
 
 # Release facts below were checked on this date against the official pages (postgresql.org, mariadb.org, php.net,
 # nodejs.org, laravel.com). They only drive suggestions and warnings: every tag is verified on the registry before use.
-CATALOG_CHECKED="2026-11-08"
-DEFAULT_PHP_VERSION="8.5"
-PHP_CANDIDATES=(8.5 8.4 8.3 8.2)
+CATALOG_CHECKED="2026-12-29"
+DEFAULT_PHP_VERSION="8.6"
+PHP_CANDIDATES=(8.6 8.5 8.4 8.3 8.2)
 NODE_CANDIDATES=(26 24 22)
+
+# Cache public metadata only. Read records as data, never as shell commands.
+CATALOG_DIR="/var/cache/hideploy/versions"
+CATALOG_STATUS="built-in defaults"
+CATALOG_LOADED=0
+declare -A VERSION_EOL=() VERSION_PATCH=() VERSION_TOP=()
+MARIADB_CANDIDATES=(12.3 11.8 11.4 10.11)
+POSTGRES_CANDIDATES=(19 18 17 16 15)
+REDIS_CANDIDATES=(8 7)
+
+catalog_records() {
+    python3 -I - "$CATALOG_DIR" "$1" <<'PY'
+import concurrent.futures, datetime, json, os, pathlib, re, subprocess, sys, tempfile, time
+
+root = pathlib.Path(sys.argv[1])
+force = sys.argv[2] == "force"
+today = datetime.date.today().isoformat()
+images = {"node": "-alpine", "php": "-fpm-alpine", "postgres": "-bookworm",
+          "mariadb": "", "redis": "-alpine", "nginx": "stable-alpine",
+          "phpmyadmin": "5-apache", "composer": "2"}
+products = {"php": "php", "node": "nodejs", "mariadb": "mariadb", "postgres": "postgresql", "redis": "redis"}
+releases = {"mail": "docker-mailserver/docker-mailserver", "webmail": "roundcube/roundcubemail",
+            "certbot": "certbot/certbot", "rclone": "rclone/rclone"}
+
+def fetch(url):
+    return subprocess.check_output(["curl", "-q", "-fsSL", "--proto", "=https", "--max-time", "8",
+                                    "--max-filesize", "2000000", url], stderr=subprocess.DEVNULL, text=True)
+
+def versions(kind):
+    if kind in releases:
+        data = json.loads(fetch("https://api.github.com/repos/" + releases[kind] + "/releases/latest"))
+        yield "release", data["tag_name"].lstrip("v"), "-", "yes"
+        return
+    manifest = fetch("https://raw.githubusercontent.com/docker-library/official-images/master/library/" + kind)
+    tags = [line[6:].split(", ") for line in manifest.splitlines() if line.startswith("Tags: ")]
+    if kind not in products:
+        for group in tags:
+            if images[kind] in group:
+                yield "release", group[0].split("-")[0], "-", "yes"
+                return
+        return
+    metadata = json.loads(fetch("https://endoflife.date/api/v1/products/" + products[kind] + "/"))
+    cycles = {r["name"]: r for r in metadata["result"]["releases"]}
+    found = {}
+    for group in tags:
+        for tag in group:
+            match = re.fullmatch(r"(\d{1,3}\.\d{1,3}(?:\.\d{1,3})?)" + images[kind], tag)
+            if not match:
+                continue
+            patch = match[1]
+            parts = patch.split(".")
+            line = ".".join(parts[:2]) if kind in ("php", "mariadb") else parts[0]
+            if line + images[kind] not in group or patch == line:
+                continue
+            cycle = cycles.get(".".join(parts[:2]) if kind == "redis" else line, {})
+            eol = cycle.get("eolFrom") or "-"
+            eligible = cycle.get("isEol") is not True and (eol == "-" or eol >= today)
+            if kind in ("node", "mariadb"):
+                eligible = eligible and cycle.get("isLts") is True and (cycle.get("ltsFrom") or "") <= today
+            if kind == "postgres" and int(line) < 15:
+                eligible = False
+            if kind == "php" and int(parts[0]) < 8:
+                eligible = False
+            if kind == "node" and int(line) < 22:
+                eligible = False
+            if kind == "redis" and int(line) < 7:
+                eligible = False
+            if line not in found or key(patch) > key(found[line][0]):
+                found[line] = patch, eol, "yes" if eligible else "no"
+    if not any(row[2] == "yes" for row in found.values()):
+        raise ValueError("No usable image")
+    for line in sorted(found, key=key, reverse=True):
+        yield (line, *found[line])
+    # Keep dates for installed lines even when their tags are no longer published.
+    for line, cycle in cycles.items():
+        if line not in found and cycle.get("eolFrom") and re.fullmatch(r"\d{1,3}(?:\.\d{1,3})?", line):
+            yield line, "-", cycle["eolFrom"], "no"
+
+def key(version):
+    return tuple(map(int, version.split(".")))
+
+def read(kind):
+    path = root / kind
+    try:
+        old = path.read_text()
+        if not force and time.time() - path.stat().st_mtime < 86400:
+            return old
+    except OSError:
+        old = ""
+    try:
+        rows = list(versions(kind))
+        if not rows:
+            raise ValueError("Missing versions")
+        for line, patch, eol, use in rows:
+            if patch != "-" and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){1,2}", patch):
+                raise ValueError("Invalid release")
+            if eol != "-":
+                datetime.date.fromisoformat(eol)
+        text = "".join(" ".join((kind, *row, today)) + "\n" for row in rows)
+        with tempfile.NamedTemporaryFile("w", dir=root, delete=False) as tmp:
+            tmp.write(text)
+        os.replace(tmp.name, path)
+        return text
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return old + "offline " + kind + "\n"
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    for result in pool.map(read, [*images, *releases]):
+        print(result, end="")
+PY
+}
+
+catalog_load() {
+    local mode="${1:-auto}" kind line patch eol use stamp records today oldest="" offline=""
+    local -a php=() node=() mariadb=() postgres=() redis=()
+    local now; now="$(date +%s)"
+    if [ "$mode" = auto ] && (( now - CATALOG_LOADED < 86400 )); then return 0; fi
+    CATALOG_LOADED="$now"
+    has_cmd python3 && mkdir -p "$CATALOG_DIR" || { warn "Using built-in versions. Online discovery needs Python 3 and writable cache storage."; return 0; }
+    info "Checking version catalog (cached for 24 hours)..."
+    records="$(catalog_records "$mode")" || { warn "Version lookup failed. Keeping previous suggestions."; return 0; }
+    today="$(date +%F)"
+    VERSION_TOP=(); VERSION_PATCH=(); VERSION_EOL=()
+    while read -r kind line patch eol use stamp; do
+        if [ "$kind" = offline ]; then offline+=" $line"; continue; fi
+        [[ "$kind" =~ ^(php|node|mariadb|postgres|redis|nginx|phpmyadmin|composer|mail|webmail|certbot|rclone)$ ]] || continue
+        [[ "$line" =~ ^(release|[0-9]{1,3}(\.[0-9]{1,3})?)$ && "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
+        if [ -z "$oldest" ] || [[ "$stamp" < "$oldest" ]]; then oldest="$stamp"; fi
+        if [[ "$eol" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then VERSION_EOL[$kind:$line]="$eol"; fi
+        [[ "$patch" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){1,2}$ ]] || continue
+        VERSION_PATCH[$kind:$line]="$patch"
+        [ "$use" = yes ] || continue
+        if [ "$eol" != "-" ] && [[ "$eol" < "$today" ]]; then continue; fi
+        [ -n "${VERSION_TOP[$kind]:-}" ] || VERSION_TOP[$kind]="$patch"
+        case "$kind" in
+            php) php+=("$line") ;; node) node+=("$line") ;; mariadb) mariadb+=("$line") ;;
+            postgres) postgres+=("$line") ;; redis) redis+=("$line") ;;
+        esac
+    done <<<"$records"
+    if [ "${#php[@]}" -gt 0 ]; then PHP_CANDIDATES=("${php[@]}"); DEFAULT_PHP_VERSION="${php[0]}"; fi
+    if [ "${#node[@]}" -gt 0 ]; then NODE_CANDIDATES=("${node[@]}"); DEFAULT_NODE_VERSION="${node[0]}"; DEFAULT_NODE_IMAGE="node:$DEFAULT_NODE_VERSION-alpine"; fi
+    if [ "${#mariadb[@]}" -gt 0 ]; then MARIADB_CANDIDATES=("${mariadb[@]}"); fi
+    if [ "${#postgres[@]}" -gt 0 ]; then POSTGRES_CANDIDATES=("${postgres[@]}"); fi
+    if [ "${#redis[@]}" -gt 0 ]; then REDIS_CANDIDATES=("${redis[@]}"); fi
+    CATALOG_STATUS="built-in defaults ($CATALOG_CHECKED)"
+    [ -z "$oldest" ] || CATALOG_STATUS="oldest source checked $oldest"
+    if [ -n "$offline" ]; then
+        CATALOG_STATUS+=" (cached or built-in data for:$offline)"
+        warn "Could not refresh:$offline. Using cached or built-in suggestions."
+    fi
+}
 
 # End of security support (YYYY-MM-DD) per version line
 catalog_eol() {   # KIND VERSION
+    if [ -n "${VERSION_EOL[$1:$2]:-}" ]; then echo "${VERSION_EOL[$1:$2]}"; return 0; fi
     case "$1:$2" in
+        php:8.6) echo 2030-12-31 ;; postgres:19) echo 2031-11-19 ;;
         php:8.2) echo 2026-12-31 ;;  php:8.3) echo 2027-12-31 ;;  php:8.4) echo 2028-12-31 ;;  php:8.5) echo 2029-12-31 ;;
         node:20) echo 2026-04-30 ;;  node:22) echo 2027-04-30 ;;  node:24) echo 2028-04-30 ;;  node:26) echo 2029-04-30 ;;
         mariadb:10.6) echo 2026-07-06 ;;   mariadb:10.11) echo 2028-02-16 ;;  mariadb:11.4) echo 2029-05-29 ;;
@@ -9144,7 +9375,7 @@ eol_plain() {   # KIND VERSION -> plain text
     local d s left
     d="$(catalog_eol "$1" "$2")"; [ -n "$d" ] || { printf 'support dates: see the vendor website'; return 0; }
     s="$(date -d "$d" +%s 2>/dev/null)" || return 0
-    left=$(( (s - $(date +%s)) / 86400 ))
+    left=$(( (s - $(date -d "today 00:00" +%s)) / 86400 ))
     if [ "$left" -lt 0 ]; then printf 'ENDED %s, no more security fixes' "$d"
     elif [ "$left" -lt 180 ]; then printf 'support ends %s (in %d days)' "$d" "$left"
     else printf 'supported until %s' "$d"; fi
@@ -9196,7 +9427,7 @@ image_exists() {
 }
 
 verify_image() {   # IMAGE -> 0 when it may be used
-    info "Checking on the registry that $1 exists..."
+    info "Checking the local image or registry for $1..."
     if image_exists "$1"; then ok "$1 is available."; return 0; fi
     warn "Could not confirm that '$1' exists (wrong tag, or this server cannot reach the registry)."
     confirm "Use it anyway?" n
@@ -9209,7 +9440,7 @@ choose_tag() {
     local item i def=0 choice n mark
     for item in "$@"; do tags+=("${item%%|*}"); notes+=("${item#*|}"); done
     for i in "${!tags[@]}"; do [ "${tags[$i]}" = "$sug" ] && def=$((i+1)); done
-    [ "$def" -gt 0 ] || def=1
+    # Without a compatible suggestion, Enter cancels instead of selecting the newest release.
     echo ""
     printf ' %sWhich %s version?%s\n' "$C_BOLD" "$label" "$C_RESET"
     [ -z "$reason" ] || explain "$reason"
@@ -9232,97 +9463,129 @@ choose_tag() {
     done
 }
 
+# Share the available lines between new installations and guided major upgrades.
+choose_service_line() {
+    local kind="$1" variant="${2:-bookworm}" label reason suffix="" re v
+    local -a lines items=()
+    catalog_load
+    case "$kind" in
+        mariadb) label=MariaDB; lines=("${MARIADB_CANDIDATES[@]}"); reason="The newest long-term support (LTS) series is suggested."
+            re='^[0-9]+\.[0-9]+(\.[0-9]+)?$' ;;
+        postgres) label=PostgreSQL; lines=("${POSTGRES_CANDIDATES[@]}"); suffix="-$variant"
+            reason="Keeping the same Debian base ($variant) avoids changing the sorting order of existing indexes."
+            re='^[0-9]+(\.[0-9]+)?(-[a-z0-9.]+)?$' ;;
+        redis) label=Redis; lines=("${REDIS_CANDIDATES[@]}"); suffix=-alpine
+            reason="The newest stable major version is suggested."
+            re='^[0-9]+(\.[0-9]+)*(-[a-z0-9.]+)?$' ;;
+    esac
+    for v in "${lines[@]}"; do
+        items+=("$v$suffix|${VERSION_PATCH[$kind:$v]:-$v} - $(eol_plain "$kind" "$v")")
+    done
+    choose_tag "$label" "${lines[0]}$suffix" "$reason" "$re" "${items[@]}"
+}
+
 # Service pickers: each sets the matching *_IMAGE variable (used by the install step that called it)
 pick_mariadb_image() {
-    choose_tag "MariaDB" "12.3" "12.3 is the newest long-term-support (LTS) line. 11.8 is the more settled one; 10.11 is the oldest still supported." \
-        '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
-        "12.3|newest LTS - $(eol_plain mariadb 12.3)" "11.8|LTS - $(eol_plain mariadb 11.8)" "10.11|older LTS - $(eol_plain mariadb 10.11)" || return 1
+    choose_service_line mariadb || return 1
     MARIADB_IMAGE="mariadb:$CHOSEN_TAG"; verify_image "$MARIADB_IMAGE"
 }
 
 pick_postgres_image() {
-    choose_tag "PostgreSQL" "18-bookworm" "The number before the dash is the major version. 'bookworm' pins the Debian base: it never changes underneath your data." \
-        '^[0-9]+(\.[0-9]+)?(-[a-z0-9.]+)?$' \
-        "18-bookworm|newest - $(eol_plain postgres 18)" "17-bookworm|previous - $(eol_plain postgres 17)" "16-bookworm|older - $(eol_plain postgres 16)" || return 1
+    choose_service_line postgres || return 1
     [ -n "$(image_series postgres "postgres:$CHOSEN_TAG")" ] || { err "The tag must start with the major version number (for example 18-bookworm)."; return 1; }
     POSTGRES_IMAGE="postgres:$CHOSEN_TAG"; verify_image "$POSTGRES_IMAGE"
 }
 
 pick_redis_image() {
-    choose_tag "Redis" "8-alpine" "Redis 8 is the current line (AGPLv3 licence: fine for running your own projects). 7 is the previous line." \
-        '^[0-9]+(\.[0-9]+)*(-[a-z0-9.]+)?$' \
-        "8-alpine|current" "7-alpine|previous line" || return 1
+    choose_service_line redis || return 1
     REDIS_IMAGE="redis:$CHOSEN_TAG"; verify_image "$REDIS_IMAGE"
 }
 
 pick_nginx_image() {
+    catalog_load
     choose_tag "nginx" "stable-alpine" "'stable' only receives fixes (calm, recommended for servers). 'mainline' also gets new features sooner." \
         '^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$' \
-        "stable-alpine|recommended" "mainline-alpine|newer features" || return 1
+        "stable-alpine|recommended ${VERSION_TOP[nginx]:-}" "mainline-alpine|newer features" || return 1
     NGINX_IMAGE="nginx:$CHOSEN_TAG"; verify_image "$NGINX_IMAGE" && cfg_set NGINX_BASE_IMAGE "$NGINX_IMAGE"
 }
 
 # ---------- project-aware suggestions (PHP and Node) ------------------------------------------------
-# constraint_ok CONSTRAINT MAJOR MINOR -> 0 when that version satisfies a composer/npm style constraint
-# (^8.2  ~8.3.0  >=8.2 <8.5  8.3.*  ^8.2 || ^8.3). Syntax that is not understood counts as satisfied.
-constraint_ok() {
-    local c="$1" tmaj="$2" tmin="$3" part tok op cmaj cmin cpat t k allok hasmin haspat
-    local -a parts toks
-    c="$(printf '%s' "$c" | tr 'A-Z' 'a-z' | sed -E 's/\|\|/|/g; s/([<>=!~^]+)[[:space:]]+/\1/g; s/,/ /g')"
-    [ -n "${c// /}" ] || return 0
-    IFS='|' read -r -a parts <<<"$c"
+# Match common Composer/npm constraints against the actual image patch when known.
+runtime_fits() {
+    local kind="$1" line="$2" con="$3" version major minor patch part tok op a b c t k ok upper
+    local -a parts tokens
+    local end; end="$(catalog_eol "$kind" "$line")"
+    if [ -n "$end" ] && [[ "$end" < "$(date +%F)" ]]; then return 1; fi
+    [ -n "${con// /}" ] || return 0
+    version="${VERSION_PATCH[$kind:$line]:-$line}"
+    [[ "$version" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){0,2}$ ]] || return 1
+    IFS=. read -r major minor patch <<<"$version"
+    t=$(( 10#$major * 1000000 + 10#${minor:-0} * 1000 + 10#${patch:-0} ))
+    con="$(sed -E 's/\|\|/|/g; s/([<>=!~^]+)[[:space:]]+/\1/g; s/,/ /g; s/([0-9.]+) +- +([0-9.]+)/>=\1 <=\2/g' <<<"${con,,}")"
+    IFS='|' read -r -a parts <<<"$con"
     for part in "${parts[@]}"; do
-        read -r -a toks <<<"$part"
-        allok=1
-        for tok in "${toks[@]}"; do
-            [[ "$tok" =~ ^(\^|~|>=|<=|>|<|=|!=)?v?([0-9]+)(\.([0-9]+|\*|x))?(\.([0-9]+|\*|x))?.*$ ]] || continue
-            op="${BASH_REMATCH[1]}"; cmaj="${BASH_REMATCH[2]}"; cmin="${BASH_REMATCH[4]}"; cpat="${BASH_REMATCH[6]}"
-            hasmin=1; haspat=1
-            if [ -z "$cmin" ] || [ "$cmin" = "*" ] || [ "$cmin" = "x" ]; then hasmin=0; cmin=0; fi
-            if [ -z "$cpat" ] || [ "$cpat" = "*" ] || [ "$cpat" = "x" ]; then haspat=0; cpat=0; fi
-            t=$(( 10#$tmaj * 1000 + 10#$tmin )); k=$(( 10#$cmaj * 1000 + 10#$cmin ))
+        read -r -a tokens <<<"$part"
+        ok=1
+        for tok in "${tokens[@]}"; do
+            [[ "$tok" = '*' || "$tok" = x ]] && continue
+            [[ "$tok" =~ ^(\^|~|>=|<=|>|<|=|!=)?v?([0-9]{1,3})(\.([0-9]{1,3}|\*|x))?(\.([0-9]{1,3}|\*|x))?$ ]] || { ok=0; break; }
+            op="${BASH_REMATCH[1]}"; a="${BASH_REMATCH[2]}"; b="${BASH_REMATCH[4]}"; c="${BASH_REMATCH[6]}"
+            [[ "$b" =~ ^[0-9]+$ ]] || b=""
+            [[ "$c" =~ ^[0-9]+$ ]] || c=""
+            k=$(( 10#$a * 1000000 + 10#${b:-0} * 1000 + 10#${c:-0} ))
+            upper=$((k+1))
+            [ -n "$c" ] || upper=$((k+1000))
+            [ -n "$b" ] || upper=$((k+1000000))
             case "$op" in
-                ""|"=")  if [ "$hasmin" -eq 0 ]; then [ "$tmaj" -eq "$cmaj" ] || allok=0; else [ "$t" -eq "$k" ] || allok=0; fi ;;
-                "^")     [ "$tmaj" -eq "$cmaj" ] && [ "$t" -ge "$k" ] || allok=0 ;;
-                "~")     if [ "$haspat" -eq 1 ]; then [ "$t" -eq "$k" ] || allok=0
-                         elif [ "$hasmin" -eq 1 ]; then [ "$tmaj" -eq "$cmaj" ] && [ "$t" -ge "$k" ] || allok=0
-                         else [ "$tmaj" -eq "$cmaj" ] || allok=0; fi ;;
-                ">=")    [ "$t" -ge "$k" ] || allok=0 ;;
-                ">")     if [ "$haspat" -eq 1 ]; then [ "$t" -ge "$k" ] || allok=0; else [ "$t" -gt "$k" ] || allok=0; fi ;;
-                "<")     if [ "$t" -lt "$k" ]; then :; elif [ "$t" -eq "$k" ] && [ "$cpat" -gt 0 ]; then :; else allok=0; fi ;;
-                "<=")    if [ "$hasmin" -eq 0 ]; then [ "$tmaj" -le "$cmaj" ] || allok=0; else [ "$t" -le "$k" ] || allok=0; fi ;;
+                ""|"=") (( t >= k && t < upper )) || ok=0 ;;
+                "!=") (( t < k || t >= upper )) || ok=0 ;;
+                "^") (( t >= k && major == 10#$a )) || ok=0 ;;
+                "~") (( t >= k && major == 10#$a )) || ok=0
+                     if [ -n "$c" ] || { [ "$kind" = node ] && [ -n "$b" ]; }; then (( t / 1000 == k / 1000 )) || ok=0; fi ;;
+                ">=") (( t >= k )) || ok=0 ;;
+                ">") if [ "$kind" = node ]; then (( t >= upper )) || ok=0; else (( t > k )) || ok=0; fi ;;
+                "<") (( t < k )) || ok=0 ;;
+                "<=") if [ "$kind" = node ]; then (( t < upper )) || ok=0; else (( t <= k )) || ok=0; fi ;;
             esac
         done
-        [ "$allok" -eq 1 ] && return 0
+        [ "$ok" -eq 1 ] && return 0
     done
     return 1
 }
 
-composer_php_constraint() { [ -f "$1/composer.json" ] || return 0; sed -n 's/.*"php"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1/composer.json" | head -n1; }
-composer_laravel_major()  {
-    local c; [ -f "$1/composer.json" ] || return 0
-    c="$(sed -n 's#.*"laravel/framework"[[:space:]]*:[[:space:]]*"\([^"]*\)".*#\1#p' "$1/composer.json" | head -n1)"
+project_requirement() {
+    local file="$1" section="$2" key="$3"
+    [ -f "$file" ] || return 0
+    if has_cmd python3; then
+        python3 -I -c 'import json,sys
+value=json.load(open(sys.argv[1])).get(sys.argv[2],{}).get(sys.argv[3])
+if isinstance(value,str): print(value)' "$file" "$section" "$key" 2>/dev/null && return 0
+    fi
+    sed -n 's#.*"'"$key"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*#\1#p' "$file" | head -n1
+}
+composer_php_constraint() { project_requirement "$1/composer.json" require php; }
+composer_laravel_major() {
+    local c; c="$(project_requirement "$1/composer.json" require laravel/framework)"
     [[ "$c" =~ ([0-9]+) ]] && printf '%s' "${BASH_REMATCH[1]}"
     return 0
 }
-pkg_node_constraint() { [ -f "$1/package.json" ] || return 0; sed -n 's/.*"node"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1/package.json" | head -n1; }
+pkg_node_constraint() { project_requirement "$1/package.json" engines node; }
 
 # The newest PHP in the list that the project allows. Laravel 10 is tested up to PHP 8.3 and Laravel 11 up to 8.4.
 suggest_php_from() {   # CONSTRAINT LARAVEL_MAJOR -> SUG_PHP, SUG_REASON
-    local con="$1" lv="$2" cap="8.5" v maj min why=""
+    local con="$1" lv="$2" cap="" v why=""
     if [[ "$lv" =~ ^[0-9]+$ ]]; then
-        if [ "$lv" -le 10 ]; then cap="8.3"; elif [ "$lv" -eq 11 ]; then cap="8.4"; fi
-        [ "$cap" = "8.5" ] || why="Laravel $lv is tested up to PHP $cap. "
+        if [ "$lv" -le 10 ]; then cap="8.3"; elif [ "$lv" -eq 11 ]; then cap="8.4"; elif [ "$lv" -eq 12 ]; then cap="8.5"; elif [ "$lv" -eq 13 ]; then cap="8.6"; fi
+        [ -z "$cap" ] || why="Laravel $lv is tested up to PHP $cap. "
     fi
     [ -z "$con" ] || why="${why}composer.json asks for php \"$con\". "
     for v in "${PHP_CANDIDATES[@]}"; do
-        maj="${v%%.*}"; min="${v#*.}"
-        [ "$(series_key "$v")" -le "$(series_key "$cap")" ] || continue
-        if [ -z "$con" ] || constraint_ok "$con" "$maj" "$min"; then
+        [ -z "$cap" ] || [ "$(series_key "$v")" -le "$(series_key "$cap")" ] || continue
+        if runtime_fits php "$v" "$con"; then
             SUG_PHP="$v"; SUG_REASON="${why}Suggested: the newest version that fits. $(eol_plain php "$v")."; return 0
         fi
     done
-    SUG_PHP="$DEFAULT_PHP_VERSION"; SUG_REASON="${why}No PHP version in the list fits exactly; check your composer.json."
+    SUG_PHP=""; SUG_REASON="${why}No PHP version in the list fits exactly; check your composer.json."
     return 1
 }
 
@@ -9330,36 +9593,34 @@ suggest_node_from() {   # CONSTRAINT -> SUG_NODE, SUG_REASON
     local con="$1" v why=""
     [ -z "$con" ] || why="package.json (engines) asks for node \"$con\". "
     for v in "${NODE_CANDIDATES[@]}"; do
-        if [ -z "$con" ] || constraint_ok "$con" "$v" 99; then
+        if runtime_fits node "$v" "$con"; then
             SUG_NODE="$v"; SUG_REASON="${why}Suggested: the newest LTS that fits. $(eol_plain node "$v")."; return 0
         fi
     done
-    SUG_NODE="${NODE_CANDIDATES[0]}"; SUG_REASON="${why}No Node version in the list fits exactly."; return 1
+    SUG_NODE=""; SUG_REASON="${why}No Node version in the list fits exactly."; return 1
 }
 
-php_menu_items() {
-    local v n
-    for v in "${PHP_CANDIDATES[@]}"; do
-        case "$v" in 8.5) n="newest" ;; 8.4) n="widely used" ;; 8.3) n="security fixes only" ;; *) n="old" ;; esac
-        printf '%s|%s - %s\n' "$v" "$n" "$(eol_plain php "$v")"
+runtime_menu_items() {
+    local kind="$1" v
+    shift
+    for v in "$@"; do
+        printf '%s|%s - %s\n' "$v" "${VERSION_PATCH[$kind:$v]:-$v}" "$(eol_plain "$kind" "$v")"
     done
 }
-node_menu_items() {
-    local v n
-    for v in "${NODE_CANDIDATES[@]}"; do
-        case "$v" in 26) n="newest LTS" ;; 24) n="LTS, more conservative" ;; *) n="LTS, in maintenance" ;; esac
-        printf '%s|%s - %s\n' "$v" "$n" "$(eol_plain node "$v")"
-    done
-}
+php_menu_items() { runtime_menu_items php "${PHP_CANDIDATES[@]}"; }
+node_menu_items() { runtime_menu_items node "${NODE_CANDIDATES[@]}"; }
 
 # pick_php [PATH] [CURRENT] -> PICK_PHP ; PATH is a project folder (composer.json is read when present)
 pick_php() {
     local path="${1:-}" cur="${2:-}" con="" lv="" sug why
     local -a items
     [ -z "$path" ] || { con="$(composer_php_constraint "$path")"; lv="$(composer_laravel_major "$path")"; }
-    suggest_php_from "$con" "$lv"; sug="$SUG_PHP"; why="$SUG_REASON"
+    suggest_php_from "$con" "$lv" || true; sug="$SUG_PHP"; why="$SUG_REASON"
     # keep the version that is already in use when it still fits the project: no surprise changes
-    if [ -n "$cur" ] && { [ -z "$con" ] || constraint_ok "$con" "${cur%%.*}" "$(cut -d. -f2 <<<"$cur")"; }; then sug="$cur"; why="${why} Keeping the version already in use ($cur)."; fi
+    if [ -n "$cur" ] && [ -n "$sug" ] && [[ " ${PHP_CANDIDATES[*]} " == *" $cur "* ]] &&
+       [ "$(series_key "$cur")" -le "$(series_key "$sug")" ] && runtime_fits php "$cur" "$con"; then
+        sug="$cur"; why="${why} Keeping the version already in use ($cur)."
+    fi
     mapfile -t items < <(php_menu_items)
     choose_tag "PHP" "$sug" "$why" '^[0-9]+\.[0-9]+(\.[0-9]+)?$' "${items[@]}" || return 1
     PICK_PHP="$CHOSEN_TAG"
@@ -9370,8 +9631,10 @@ pick_node() {   # [PATH] [CURRENT] -> PICK_NODE (major version number)
     local path="${1:-}" cur="${2:-}" con="" sug why
     local -a items
     [ -z "$path" ] || con="$(pkg_node_constraint "$path")"
-    suggest_node_from "$con"; sug="$SUG_NODE"; why="$SUG_REASON"
-    if [ -n "$cur" ] && { [ -z "$con" ] || constraint_ok "$con" "$cur" 99; }; then sug="$cur"; why="${why} Keeping the version already in use ($cur)."; fi
+    suggest_node_from "$con" || true; sug="$SUG_NODE"; why="$SUG_REASON"
+    if [ -n "$cur" ] && [[ " ${NODE_CANDIDATES[*]} " == *" $cur "* ]] && runtime_fits node "$cur" "$con"; then
+        sug="$cur"; why="${why} Keeping the version already in use ($cur)."
+    fi
     mapfile -t items < <(node_menu_items)
     choose_tag "Node.js" "$sug" "$why" '^[0-9]{2}(\.[0-9]+)*$' "${items[@]}" || return 1
     PICK_NODE="$CHOSEN_TAG"
@@ -9398,7 +9661,7 @@ check_php_fit() {   # PATH
     local path="$1" v con
     v="$(dockerfile_php_version "$path")"; con="$(composer_php_constraint "$path")"
     [ -n "$v" ] && [ -n "$con" ] || return 0
-    constraint_ok "$con" "${v%%.*}" "$(cut -d. -f2 <<<"$v")" && return 0
+    runtime_fits php "$v" "$con" && return 0
     warn "composer.json asks for php \"$con\" but the Dockerfile builds PHP $v: 'composer install' will probably fail."
     return 1
 }
@@ -9417,7 +9680,7 @@ upd_running_version() {
     local c; c="$(upd_container "$1")"
     container_running "$c" || { printf 'not running'; return 0; }
     case "$1" in
-        mariadb)  docker exec "$c" sh -c 'mariadbd --version 2>/dev/null || mysqld --version 2>/dev/null' | sed -n 's/.*Ver \([0-9][0-9.]*\).*/\1/p' | head -n1 ;;
+        mariadb)  docker exec "$c" sh -c 'mariadbd --version 2>/dev/null || mysqld --version 2>/dev/null' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 ;;
         postgres) docker exec "$c" postgres --version 2>/dev/null | sed -n 's/.*) \([0-9][0-9.]*\).*/\1/p' | head -n1 ;;
         redis)    docker exec "$c" redis-server --version 2>/dev/null | sed -n 's/.*v=\([0-9][0-9.]*\).*/\1/p' | head -n1 ;;
         nginx)    docker exec "$c" nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p' | head -n1 ;;
@@ -9438,25 +9701,88 @@ upd_volume_of() { docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$2\
 
 upd_nginx_built() { brotli_on && [ "$(cfg_get NGINX_BROTLI_MODE || true)" = "build" ]; }
 
+# Host packages and short-lived images do not use Compose or service rollback.
+upd_tools() {
+    local choice name current candidate image cmd pkg state i=0
+    local -a targets=() packages=(docker-ce docker-ce-cli docker.io docker-buildx-plugin docker-compose-plugin docker-compose-v2 gitlab-runner)
+    section "Host packages and utility images"
+    explain "APT candidates come from this server's configured repositories. Tool images show upstream releases."
+    if ! apt-get update -o APT::Update::Error-Mode=any; then
+        warn "Could not refresh APT. Showing cached candidates only."
+    fi
+    printf '  %-4s %-24s %-30s %-30s %s\n' "#" "PACKAGE / IMAGE" "INSTALLED" "CANDIDATE / RELEASE" "STATUS"
+    for pkg in "${packages[@]}"; do
+        current="$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$pkg" 2>/dev/null)" || continue
+        [[ "$current" = "installed "* ]] || continue
+        current="${current#installed }"
+        candidate="$(LC_ALL=C apt-cache policy "$pkg" | awk '/Candidate:/ {print $2; exit}')"
+        state="no newer candidate"
+        if [ -z "$candidate" ] || [ "$candidate" = "(none)" ]; then state="unavailable"
+        elif dpkg --compare-versions "$candidate" gt "$current"; then state="update available"; fi
+        targets+=("$pkg"); i=$((i+1))
+        printf '  %-4s %-24s %-30s %-30s %s\n' "$i" "$pkg" "$current" "${candidate:-?}" "$state"
+    done
+    if docker_ready; then
+        for name in certbot rclone; do
+            if [ "$name" = certbot ]; then image="$CERTBOT_IMAGE"; cmd=--version
+            else image="$RCLONE_IMAGE"; cmd=version; fi
+            current="not downloaded"
+            if docker image inspect "$image" >/dev/null 2>&1; then
+                current="$(docker run --rm --pull=never --network none "$image" "$cmd" 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+            fi
+            targets+=("$image"); i=$((i+1))
+            printf '  %-4s %-24s %-30s %-30s %s\n' "$i" "$image" "${current:-?}" "${VERSION_TOP[$name]:-?}" "on demand"
+        done
+    fi
+    [ "$i" -gt 0 ] || { info "No managed packages or Docker daemon found."; return 0; }
+    read -r -p "Choose a number to update (Enter = back): " choice
+    [[ "$choice" =~ ^[1-9][0-9]?$ ]] && [ "$choice" -le "$i" ] || return 0
+    name="${targets[$((choice-1))]}"
+    if [ "$name" = "$CERTBOT_IMAGE" ] || [ "$name" = "$RCLONE_IMAGE" ]; then
+        confirm "Download $name for future runs?" n || return 0
+        docker pull "$name" || { err "Download failed."; return 1; }
+    else
+        warn "This can restart Docker or GitLab Runner and interrupt sites or jobs. Schedule a maintenance window."
+        apt-get -s --only-upgrade --no-remove install "$name" || return 1
+        confirm "Apply the APT upgrade for $name and its required dependencies?" n || return 0
+        apt-get --only-upgrade --no-remove install "$name" || { err "APT upgrade failed."; return 1; }
+    fi
+}
+
+# A moving database tag (latest, lts, etc.) can silently cross a major boundary.
+upd_line_pinned() {
+    local id="$1" tag series running
+    case "$id" in mariadb|postgres|redis) ;; *) return 0 ;; esac
+    tag="$(image_tag "$2")"
+    series="$(image_series "$id" "$2")"
+    running="$(upd_running_version "$id")"
+    if [ -z "$series" ] || [ -z "$running" ] || [[ ! "$tag" =~ ^[0-9]+(\.[0-9]+)*(-[a-z0-9.]+)?$ ]] ||
+       { [[ "$running" =~ ^[0-9] ]] && [ "$(image_series "$id" "$id:$running")" != "$series" ]; }; then
+        warn "$(upd_label "$id"): could not verify a fixed version line. Check the running version and Compose tag. Use option 4 for major upgrades."
+        return 1
+    fi
+}
+
 # ---------- overview and check ------------------------------------------------------------------------
 upd_overview() {
     local id img run kind ser eol pend
-    printf '  %-20s %-14s %s\n' "COMPONENT" "RUNNING" "IMAGE / SUPPORT"
+    printf '  %-20s %-14s %-14s %s\n' "COMPONENT" "RUNNING" "STABLE / LTS" "IMAGE / SUPPORT"
     for id in $(upd_ids); do
         upd_installed "$id" || continue
         img="$(upd_image "$id")"; run="$(upd_running_version "$id")"; kind="$(upd_kind "$id")"; eol=""
         if [ -n "$kind" ]; then ser="$(image_series "$kind" "$img")"; [ -z "$ser" ] || eol="  $(eol_text "$kind" "$ser")"; fi
         pend=""
         if docker_ready && container_running "$(upd_container "$id")" && upd_pending "$id"; then pend="  ${C_GREEN}update ready${C_RESET}"; fi
-        printf '  %-20s %-14s %s%s%s%s%s\n' "$(upd_label "$id")" "${run:-?}" "$C_DIM" "$img" "$C_RESET" "$eol" "$pend"
+        printf '  %-20s %-14s %-14s %s%s%s%s%s\n' "$(upd_label "$id")" "${run:-?}" "${VERSION_TOP[$id]:-?}" "$C_DIM" "$img" "$C_RESET" "$eol" "$pend"
     done
 }
 
 upd_check_all() {
     section "Checking for updates"
+    catalog_load force
     docker_ready || { err "Docker is not ready."; return 1; }
     explain "Downloads the newest build of every installed image (same version line). Nothing is started or changed yet."
-    local id img n=0 note
+    local id img n=0 note failed=0
     for id in $(upd_ids); do
         upd_installed "$id" || continue
         img="$(upd_image "$id")"
@@ -9464,20 +9790,21 @@ upd_check_all() {
             note="built on this server: use Shared Services -> Brotli -> Rebuild (or option 2 here)"
             printf '  %-20s %s\n' "$(upd_label "$id")" "$note"; continue
         fi
+        upd_line_pinned "$id" "$img" || { failed=$((failed+1)); continue; }
         printf '  %-20s ' "$(upd_label "$id")"
-        if ! docker pull -q "$img" >/dev/null 2>&1; then printf '%scould not download %s%s\n' "$C_YELLOW" "$img" "$C_RESET"; continue; fi
+        if ! docker pull -q "$img" >/dev/null 2>&1; then printf '%scould not download %s%s\n' "$C_YELLOW" "$img" "$C_RESET"; failed=$((failed+1)); continue; fi
         if container_state "$(upd_container "$id")" | grep -q missing; then printf 'installed, container missing\n'
         elif upd_pending "$id"; then printf '%supdate ready%s (%s)\n' "$C_GREEN" "$C_RESET" "$img"; n=$((n+1))
         else printf 'up to date (%s)\n' "$img"; fi
     done
-    cfg_set UPD_LAST_CHECK "$(date +%s)"
+    if [ "$failed" -eq 0 ]; then cfg_set UPD_LAST_CHECK "$(date +%s)"; else warn "$failed service(s) could not be checked."; fi
     echo ""
-    if [ "$n" -gt 0 ]; then ok "$n update(s) ready. Install them with option 2 or 3."; else ok "Everything is on the newest build of its version line."; fi
+    if [ "$n" -gt 0 ]; then ok "$n update(s) ready. Install them with option 2 or 3."; else info "No pending updates found among the checked services."; fi
     local id2 ser latest
     for id2 in mariadb postgres redis; do
         upd_installed "$id2" || continue
         ser="$(image_series "$id2" "$(upd_image "$id2")")"; [ -n "$ser" ] || continue
-        case "$id2" in mariadb) latest="12.3" ;; postgres) latest="18" ;; redis) latest="8" ;; esac
+        case "$id2" in mariadb) latest="${MARIADB_CANDIDATES[0]}" ;; postgres) latest="${POSTGRES_CANDIDATES[0]}" ;; redis) latest="${REDIS_CANDIDATES[0]}" ;; esac
         if [ "$(series_key "$ser")" -lt "$(series_key "$latest")" ]; then
             info "$(upd_label "$id2") $ser is not the newest line ($latest). Upgrade (guided, option 4): $(eol_plain "$id2" "$ser")."
         fi
@@ -9598,6 +9925,7 @@ upd_apply() {   # ID
         explain "This nginx contains Brotli modules built on this server, so it is rebuilt instead of pulled."
         brotli_rebuild; return $?
     fi
+    upd_line_pinned "$id" "$img" || return 1
     info "Downloading the newest build of $img ..."
     docker pull -q "$img" >/dev/null 2>&1 || { err "Could not download $img (no internet, or the registry is unreachable). Nothing was changed."; return 1; }
     if ! upd_pending "$id"; then
@@ -9613,19 +9941,21 @@ upd_apply() {   # ID
     esac
     explain "Before anything changes HiDeploy keeps the old image; if the new one does not start healthy it goes back to it automatically."
     upd_confirm "Update $(upd_label "$id") now?" y || { info "Cancelled."; return 0; }
-    upd_safety_backup "$id" || { confirm "The safety backup failed. Continue without it?" n || return 1; }
+    if ! upd_safety_backup "$id"; then
+        case "$id" in mariadb|postgres) err "Database backup failed. Update cancelled."; return 1 ;; esac
+        confirm "The safety backup failed. Continue without it?" n || return 1
+    fi
     old_id="$(docker inspect -f '{{.Image}}' "$c" 2>/dev/null)"
     keep="hideploy-rollback/${id}:before-update"
     [ -z "$old_id" ] || docker tag "$old_id" "$keep" >/dev/null 2>&1
     info "Starting the new version..."
-    docker compose -f "$f" up -d >/dev/null 2>&1
-    if upd_wait_ok "$c" && upd_post_check "$id"; then
+    if docker compose -f "$f" up -d --pull never >/dev/null 2>&1 && upd_wait_ok "$c" && upd_post_check "$id"; then
         ok "$(upd_label "$id") now runs $(upd_running_version "$id") ($img)."
         return 0
     fi
     err "The new version did not come up correctly. Going back to the previous one..."
     if [ -n "$old_id" ] && docker tag "$keep" "$img" >/dev/null 2>&1; then
-        docker compose -f "$f" up -d --force-recreate >/dev/null 2>&1
+        docker compose -f "$f" up -d --pull never --force-recreate >/dev/null 2>&1
         if upd_wait_ok "$c"; then ok "Rolled back: $(upd_label "$id") runs $(upd_running_version "$id") again."; else err "Roll-back did not become healthy either. Check: docker logs $c"; fi
     else
         err "No previous image was kept. Check: docker logs $c"
@@ -9650,21 +9980,27 @@ upd_apply_menu() { upd_pick_component || return 0; upd_apply "$UPD_PICK"; }
 upd_apply_all() {
     section "Update everything that has an update ready"
     docker_ready || { err "Docker is not ready."; return 1; }
-    local id img
+    local id img failed=0
     local -a todo=()
     for id in $(upd_ids); do
         upd_installed "$id" || continue
         if [ "$id" = "nginx" ] && upd_nginx_built; then continue; fi
-        img="$(upd_image "$id")"; docker pull -q "$img" >/dev/null 2>&1 || continue
+        img="$(upd_image "$id")"
+        upd_line_pinned "$id" "$img" || { failed=1; continue; }
+        docker pull -q "$img" >/dev/null 2>&1 || { warn "Could not check $img."; failed=1; continue; }
         container_running "$(upd_container "$id")" && upd_pending "$id" && todo+=("$id")
     done
-    [ "${#todo[@]}" -gt 0 ] || { ok "Nothing to update."; cfg_set UPD_LAST_CHECK "$(date +%s)"; return 0; }
+    if [ "${#todo[@]}" -eq 0 ]; then
+        [ "$failed" -eq 0 ] || { warn "Some services could not be checked."; return 1; }
+        ok "Nothing to update."; cfg_set UPD_LAST_CHECK "$(date +%s)"; return 0
+    fi
     echo "  Ready: ${todo[*]}"
     warn "One by one, each with its own safety backup and automatic roll-back. Each restart is short, but sites may show errors for a moment."
     confirm "Update all of them now?" y || return 0
     UPD_ASSUME_YES=yes
-    for id in "${todo[@]}"; do upd_apply "$id" || warn "$(upd_label "$id") was not updated."; done
+    for id in "${todo[@]}"; do upd_apply "$id" || { failed=1; warn "$(upd_label "$id") was not updated."; }; done
     UPD_ASSUME_YES=no
+    [ "$failed" -eq 0 ] || return 1
     cfg_set UPD_LAST_CHECK "$(date +%s)"
 }
 
@@ -9752,9 +10088,7 @@ upd_postgres_major() {
             "  3. restore + check that every table count matches   4. the OLD volume stays untouched until you delete it." \
             "If anything fails, the old version is started again automatically."
     variant="$(image_tag "$UPD_CUR_IMAGE")"; variant="${variant#*-}"; [ "$variant" != "$(image_tag "$UPD_CUR_IMAGE")" ] || variant="bookworm"
-    choose_tag "PostgreSQL" "18-$variant" "Pick the new major version. Keeping the same Debian base ('$variant') avoids sorting-order changes in your indexes." \
-        '^[0-9]+(\.[0-9]+)?(-[a-z0-9.]+)?$' \
-        "18-$variant|newest - $(eol_plain postgres 18)" "17-$variant|$(eol_plain postgres 17)" "16-$variant|$(eol_plain postgres 16)" || return 0
+    choose_service_line postgres "$variant" || return 0
     newimg="postgres:$CHOSEN_TAG"; newmajor="$(image_series postgres "$newimg")"
     [ -n "$newmajor" ] || { err "The tag must start with the major version."; return 1; }
     [ "$newmajor" -gt "$cur" ] || { err "PostgreSQL cannot be downgraded: the new version must be higher than $cur."; return 1; }
@@ -9801,9 +10135,7 @@ upd_mariadb_major() {
             "  1. a verified dump of every database   2. a new empty server of the new version   3. databases and users are" \
             "  re-created from each project's .env, the dumps are loaded and every table count is compared." \
             "The old volume stays untouched until you delete it. If anything fails, the old version is started again."
-    choose_tag "MariaDB" "12.3" "Pick the new line. LTS lines are supported for years; do not pick a rolling line (for example 13.0) for servers." \
-        '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
-        "12.3|newest LTS - $(eol_plain mariadb 12.3)" "11.8|LTS - $(eol_plain mariadb 11.8)" "10.11|LTS - $(eol_plain mariadb 10.11)" || return 0
+    choose_service_line mariadb || return 0
     newimg="mariadb:$CHOSEN_TAG"; newser="$(image_series mariadb "$newimg")"
     [ "$(series_key "$newser")" -gt "$(series_key "$cur")" ] || { err "MariaDB cannot be downgraded: the new line must be newer than $cur."; return 1; }
     verify_image "$newimg" || return 1
@@ -9863,7 +10195,7 @@ upd_redis_major() {
     local cur="$UPD_CUR_SERIES" ts dir newimg newmajor bak before after pass f="$REDIS_DIR/docker-compose.yml"
     explain "Current: Redis $cur ($UPD_CUR_IMAGE). Redis keeps cache, sessions and queued jobs; the new version reads the same files." \
             "HiDeploy saves a copy of the data first and goes back automatically if the new version does not start."
-    choose_tag "Redis" "8-alpine" "Redis 8 is the current line." '^[0-9]+(\.[0-9]+)*(-[a-z0-9.]+)?$' "8-alpine|current" "7-alpine|previous line" || return 0
+    choose_service_line redis || return 0
     newimg="redis:$CHOSEN_TAG"; newmajor="$(image_series redis "$newimg")"
     [ "$newmajor" -gt "$cur" ] || { err "The new version must be higher than $cur."; return 1; }
     verify_image "$newimg" || return 1
@@ -9872,9 +10204,9 @@ upd_redis_major() {
     ts="$(date +%F_%H%M%S)"; dir="$BACKUP_DIR/upgrade-redis-$cur-to-$newmajor-$ts"; mkdir -p "$dir"; chmod 700 "$dir"
     pass="$(redis_pass)"
     before="$(docker exec -e "REDISCLI_AUTH=$pass" "$REDIS_CONTAINER" redis-cli DBSIZE 2>/dev/null | tr -dc '0-9')"
-    docker exec -e "REDISCLI_AUTH=$pass" "$REDIS_CONTAINER" redis-cli SAVE >/dev/null 2>&1 || true
+    docker exec -e "REDISCLI_AUTH=$pass" "$REDIS_CONTAINER" redis-cli SAVE 2>/dev/null | grep -qx OK || { err "Redis SAVE failed. Upgrade cancelled."; return 1; }
     docker run --rm --entrypoint tar -v "$(upd_volume_of "$REDIS_CONTAINER" /data):/data:ro" -v "$dir:/out" "$UPD_CUR_IMAGE" czf /out/redis-data.tgz -C /data . 2>/dev/null \
-        && ok "Data copy saved: $dir/redis-data.tgz" || warn "Could not copy the data (continuing: Redis only holds cache and queues)."
+        && tar -tzf "$dir/redis-data.tgz" >/dev/null && ok "Data copy saved: $dir/redis-data.tgz" || { err "Redis backup failed. Upgrade cancelled."; return 1; }
     docker pull -q "$newimg" >/dev/null 2>&1 || docker image inspect "$newimg" >/dev/null 2>&1 || { err "Could not download $newimg. Nothing was changed."; return 1; }
     bak="$f.bak-$ts"; cp "$f" "$bak"
     sed -i "s|^    image: .*|    image: $newimg|" "$f"
@@ -9927,18 +10259,30 @@ upd_projects_list() {   # -> fills UPD_PROJ (array of paths) and prints the tabl
     UPD_PROJ=()
     mapfile -t UPD_PROJ < <(find "$PROJECTS_DIR" -mindepth 2 -maxdepth 2 -name .deploy.env -printf '%h\n' 2>/dev/null | sort)
     [ "${#UPD_PROJ[@]}" -gt 0 ] || { err "No projects deployed yet."; return 1; }
-    local i=0 p typ v src run
-    printf '\n  %-4s %-32s %-8s %-10s %s\n' "#" "DOMAIN" "TYPE" "VERSION" "SUPPORT"
+    local i=0 p typ v c run kind line suggested
+    printf '\n  %-4s %-32s %-13s %-12s %-12s %-12s %s\n' "#" "DOMAIN" "TYPE" "RUNNING" "CONFIGURED" "SUGGESTED" "SUPPORT"
     for p in "${UPD_PROJ[@]}"; do
         i=$((i+1))
-        typ="$( . "$p/.deploy.env" 2>/dev/null; echo "${PROJECT_TYPE:-laravel}" )"
+        typ="$(kv_get "$p/.deploy.env" PROJECT_TYPE || true)"; typ="${typ:-laravel}"
+        c="$(kv_get "$p/.deploy.env" CONTAINER_NAME || true)"
         if is_node_project "$typ"; then
-            v="$( . "$p/.deploy.env" 2>/dev/null; echo "${NODE_VERSION:-}" )"; [ -n "$v" ] || v="$(dockerfile_node_version "$p")"
-            printf '  %-4s %-32s %-8s %-10s %s\n' "$i" "$(basename "$p")" "$typ" "node ${v:-?}" "$(eol_text node "${v%%.*}")"
+            kind=node
+            v="$(kv_get "$p/.deploy.env" NODE_VERSION || true)"; [ -n "$v" ] || v="$(dockerfile_node_version "$p")"
+            suggest_node_from "$(pkg_node_constraint "$p")" || true
+            suggested="$SUG_NODE"
         else
-            v="$( . "$p/.deploy.env" 2>/dev/null; echo "${PHP_VERSION:-}" )"; [ -n "$v" ] || v="$(dockerfile_php_version "$p")"
-            printf '  %-4s %-32s %-8s %-10s %s\n' "$i" "$(basename "$p")" "$typ" "php ${v:-?}" "$(eol_text php "$(cut -d. -f1,2 <<<"$v")")"
+            kind=php
+            v="$(kv_get "$p/.deploy.env" PHP_VERSION || true)"; [ -n "$v" ] || v="$(dockerfile_php_version "$p")"
+            suggest_php_from "$(composer_php_constraint "$p")" "$(composer_laravel_major "$p")" || true
+            suggested="$SUG_PHP"
         fi
+        run=""
+        if [ -n "$c" ] && container_running "$c"; then
+            run="$(docker exec "$c" "$kind" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+        fi
+        line="${run:-$v}"
+        if [ "$kind" = node ]; then line="${line%%.*}"; else line="$(cut -d. -f1,2 <<<"$line")"; fi
+        printf '  %-4s %-32s %-13s %-12s %-12s %-12s %s\n' "$i" "$(basename "$p")" "$typ" "${run:-?}" "$kind ${v:-?}" "${suggested:-?}" "$(eol_text "$kind" "$line")"
     done
 }
 
@@ -9984,17 +10328,20 @@ upd_self_update() {
 
 menu_updates() {
     local c
+    catalog_load
     while true; do
         clear; banner "11) Updates and versions" "$C_CYAN"
-        explain "Versions checked by this script: $CATALOG_CHECKED (every tag is verified on the registry before it is used)."
+        explain "Version catalog: $CATALOG_STATUS. Option 1 refreshes it. A '?' means the version is unknown."
+        printf '  PHP %s   Node LTS %s   Composer %s\n' "${VERSION_TOP[php]:-$DEFAULT_PHP_VERSION}" "${VERSION_TOP[node]:-$DEFAULT_NODE_VERSION}" "${VERSION_TOP[composer]:-?}"
         echo ""; upd_overview; echo ""
-        echo " 1) Check for updates now (downloads the newest builds, installs nothing)"
+        echo " 1) Refresh catalog and check shared services (downloads images only)"
         echo " 2) Update one component (same version line: safe, with backup and automatic roll-back)"
-        echo " 3) Update ALL components that have an update ready"
+        echo " 3) Update all shared services with pending updates"
         echo " 4) Upgrade to a NEWER version line (PostgreSQL / MariaDB / Redis: guided, with dump and roll-back)"
         echo " 5) Projects: see and change the PHP / Node version of each project"
         echo " 6) Remove old data left by a major upgrade"
         echo " 7) Update HiDeploy itself"
+        echo " 8) Host and tools: Docker, Compose, GitLab Runner, Certbot, rclone"
         echo " 0) Back"
         read -r -p "Select: " c; echo ""
         case "$c" in
@@ -10005,6 +10352,7 @@ menu_updates() {
             5) upd_projects_menu; pause ;;
             6) run_item upd_cleanup_old ;;
             7) run_item upd_self_update ;;
+            8) run_item upd_tools ;;
             0) return ;;
             *) err "Invalid option."; sleep 1 ;;
         esac
