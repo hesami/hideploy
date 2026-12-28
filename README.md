@@ -44,7 +44,9 @@ less install.sh
 sudo bash install.sh
 ```
 
-To install a specific release instead of the latest `main`:
+By default, the installer and `sudo hideploy update` download the tag marked **Latest** on GitHub Releases. Publish a release with a tag such as `v2.0.0` to ship an update. The installer records the tag in the installed copy, so no source version edit is needed. If GitHub cannot resolve the release, the existing installation stays in place.
+
+To pin a release, set `HIDEPLOY_REF` for that installation. Use `HIDEPLOY_REF=main` to try unreleased changes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hesami/hideploy/main/install.sh | sudo HIDEPLOY_REF=v1.0.0 bash
@@ -66,6 +68,8 @@ sudo hideploy notify-run  # send waiting notifications and check the server (the
 ```
 
 ### Manual install
+
+Copying the script directly bypasses release detection and displays `dev` as the version.
 
 ```bash
 git clone https://github.com/hesami/hideploy.git

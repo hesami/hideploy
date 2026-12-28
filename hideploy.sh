@@ -30,7 +30,7 @@
 
 set -uo pipefail
 
-HIDEPLOY_VERSION="1.9.0"
+HIDEPLOY_VERSION="dev"
 HIDEPLOY_REPO="hesami/hideploy"
 
 # ----------------------------------------------------------------------------
@@ -9977,7 +9977,7 @@ upd_projects_menu() {
 
 upd_self_update() {
     section "Update HiDeploy itself"
-    explain "Installs the newest HiDeploy from GitHub ($HIDEPLOY_REPO). Your settings and projects are not touched."
+    explain "Installs the latest published HiDeploy release from GitHub ($HIDEPLOY_REPO). Your settings and projects are not touched."
     confirm "Update HiDeploy now?" y || return 0
     curl -fsSL "https://raw.githubusercontent.com/${HIDEPLOY_REPO}/main/install.sh" | bash
 }
@@ -10083,7 +10083,7 @@ Usage:
   sudo hideploy            open the interactive menu
   hideploy --version       show the installed version
   hideploy --help          show this help
-  sudo hideploy update     install the latest version from GitHub (${HIDEPLOY_REPO})
+  sudo hideploy update     install the latest GitHub release (${HIDEPLOY_REPO})
   sudo hideploy backup-run run one backup now (this is what the nightly job calls)
   sudo hideploy cleanup-run run the safe disk cleanup now (the weekly job calls this)
   sudo hideploy security-check  print the security report (firewall, fail2ban, updates, SSH, ports, files)
