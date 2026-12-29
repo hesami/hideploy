@@ -1264,7 +1264,7 @@ EOF
 
       echo "==> Health check (informational)"
       curl -s -o /dev/null -w "HTTPS status: %{http_code}\n" -k --max-time 15 \
-        --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/up" || true
+        --noproxy "$DOMAIN" --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/up" || true
 
       record ok
       trap - EXIT
@@ -2872,7 +2872,7 @@ EOF
 
       echo "==> Health check (informational)"
       curl -s -o /dev/null -w "HTTPS status: %{http_code}\n" -k --max-time 15 \
-        --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" || true
+        --noproxy "$DOMAIN" --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" || true
 
       record ok
       trap - EXIT
@@ -5124,7 +5124,7 @@ perf_diagnose() {
         printf '\n  %s%s%s (%s)\n' "$C_BOLD" "$dom" "$C_RESET" "${PROJECT_TYPE:-laravel}"
         t1=0; t2=0; t3=0
         for i in 1 2 3; do
-            out="$(curl -o /dev/null -s -k --max-time 40 --resolve "$dom:443:127.0.0.1" --resolve "$dom:80:127.0.0.1" \
+            out="$(curl -o /dev/null -s -k --max-time 40 --noproxy "$dom" --resolve "$dom:443:127.0.0.1" --resolve "$dom:80:127.0.0.1" \
                 -w '%{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{http_code}' "$scheme://$dom/" 2>/dev/null)"
             read -r dns conn tls ttfb total code <<< "${out:-0 0 0 0 0 000}"
             printf '    run %s (nginx on this server): first byte %.2fs, total %.2fs, HTTP %s\n' "$i" "$ttfb" "$total" "$code"
