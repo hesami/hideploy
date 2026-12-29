@@ -374,6 +374,77 @@ dbx_table_count() {   # ENGINE DB -> number of tables (0 when the database does 
     printf '%s' "${n:-0}"
 }
 
+# Resolve only local, managed databases. Never evaluate .env or pass a URI on argv.
+project_db_value() {
+    local path="$1" eng="$2" field="${3:-database}" db url host port user parsed key
+    local file="$path/.env" value
+    [ -r "$file" ] && [ -r "$path/.deploy.env" ] || return 1
+    case "$(kv_get "$path/.deploy.env" DB_ENGINE)" in ""|"$eng") ;; *) return 1 ;; esac
+    for key in DB_DATABASE DB_USERNAME DATABASE_URL DB_HOST DB_PORT; do
+        value="$(env_get "$file" "$key" || true)"
+        value="${value%$'\r'}"
+        if [[ "$value" == \'*\' ]]; then value="${value:1:-1}"; fi
+        case "$key" in
+            DB_DATABASE) db="$value" ;;
+            DB_USERNAME) user="$value" ;;
+            DATABASE_URL) url="$value" ;;
+            DB_HOST) host="$value" ;;
+            DB_PORT) port="$value" ;;
+        esac
+    done
+    if [ -n "$url" ]; then
+        parsed="$(printf '%s' "$url" | python3 -I -c '
+import sys, urllib.parse as u
+try:
+    url = u.urlsplit(sys.stdin.read())
+    engine, host, port = sys.argv[1:]
+    schemes = ("postgres", "postgresql") if engine == "postgres" else ("mysql", "mariadb")
+    name = u.unquote(url.path[1:])
+    user = u.unquote(url.username or "")
+    if (url.scheme not in schemes or url.hostname != host or
+        url.port not in (None, int(port)) or not url.path.startswith("/") or not name or
+        set(u.parse_qs(url.query)).intersection({"host","hostaddr","port","dbname","service"}) or
+        any(c in name+user for c in "|\r\n")):
+        sys.exit(1)
+    print(name+"|"+user)
+except ValueError:
+    sys.exit(1)
+' "$eng" "$(db_container_of "$eng")" "$(db_port_of "$eng")")" || return 1
+        [ -z "$db" ] || [ "$db" = "${parsed%%|*}" ] || return 1
+        db="${parsed%%|*}"
+        [ -n "$user" ] || user="${parsed#*|}"
+    else
+        [ -z "$host" ] || [ "$host" = "$(db_container_of "$eng")" ] || return 1
+        [ -z "$port" ] || [ "$port" = "$(db_port_of "$eng")" ] || return 1
+    fi
+    valid_db_name "$eng" "$db" || return 1
+    if [ "$field" = user ]; then
+        valid_db_user "$eng" "$user" || return 1
+        printf '%s' "$user"
+    else
+        printf '%s' "$db"
+    fi
+}
+
+# Use a separate connection check: a failed query must never look like an empty DB.
+bk_table_count() {
+    if [ "$1" = postgres ]; then
+        printf '%s\n' "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') AND schemaname !~ '^pg_temp_';" | pg_sql -d "$2"
+    else
+        printf "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='%s' AND TABLE_TYPE='BASE TABLE';\n" "$2" | db_sql
+    fi
+}
+
+# Read the entire stream so pipefail also catches truncated gzip and GPG failures.
+bk_check_dump() {
+    local file="$1" expected="${2:-0}"
+    {
+        if [[ "$file" == *.gpg ]]; then bk_decrypt "$file" -; else cat -- "$file"; fi
+    } | gzip -dc | LC_ALL=C awk -v min="$expected" '
+        /^CREATE (UNLOGGED |TEMPORARY )?TABLE / { n++ }
+        END { exit !(n > 0 && n >= min) }'
+}
+
 # dbx_dump ENGINE DB [extra mariadb-dump options] — plain SQL on stdout
 dbx_dump() {
     local e="$1" db="$2"; shift 2
@@ -437,7 +508,7 @@ pg_import_file() {
               || $0 ~ /^(CREATE|ALTER|DROP) ROLE / || $0 ~ /^COMMENT ON DATABASE /) next
           print }' \
         | docker exec -i "$PG_CONTAINER" psql -U postgres -X -q -d "$db" -v ON_ERROR_STOP=1 --single-transaction >/dev/null
-    rc="${PIPESTATUS[2]}"
+    rc=$?
     if [ "$rc" -ne 0 ]; then
         err "Import failed (see the SQL error above). Nothing was imported: the database is unchanged."
         return 1
@@ -2286,8 +2357,8 @@ project_restore_db() {
     [ "$USE_DATABASE" = "yes" ] || { err "This project has no database. Use 'Add a database' first."; return 1; }
     eng="$(db_engine_of "$path")"
     db_running "$eng" || { err "The $(db_engine_label "$eng") container is not running."; return 1; }
-    db="$(env_get "$path/.env" DB_DATABASE)"; dbuser="$(env_get "$path/.env" DB_USERNAME)"
-    valid_db_name "$eng" "$db" || { err "DB_DATABASE is missing or invalid in $path/.env"; return 1; }
+    db="$(project_db_value "$path" "$eng")" || { err "Cannot identify the local database in $path/.env"; return 1; }
+    dbuser="$(project_db_value "$path" "$eng" user)" || dbuser=""
     if [ "$eng" = "postgres" ]; then
         explain "Target database: $db (PostgreSQL)" "Supports .sql and .sql.gz files made by pg_dump (plain SQL format)."
     else
@@ -2305,6 +2376,7 @@ project_restore_db() {
         1) warn "All current data in '$db' will be replaced (an automatic backup is made first)."
            read -r -p "${C_RED}Type the database name to confirm ($db): ${C_RESET}" typed
            [ "$typed" = "$db" ] || { info "Cancelled."; return 0; }
+           [ -n "$dbuser" ] || { err "Missing or invalid database owner."; return 1; }
            project_backup "$path" || { err "The safety backup failed, so nothing was changed."; return 1; } ;;
         2) [ "${tables:-0}" -gt 0 ] && warn "$tables table(s) already exist; any table with the same name will make the import stop with an error."
            confirm "Continue?" n || { info "Cancelled."; return 0; } ;;
@@ -3427,15 +3499,13 @@ project_backup() {
     load_project "$path" || return 1
     if [ "$USE_DATABASE" != "yes" ]; then warn "This project has no database — nothing to back up."; return 0; fi
     eng="$(db_engine_of "$path")"
-    db="$(env_get "$path/.env" DB_DATABASE)"
-    [ -n "$db" ] || { err "DB_DATABASE not found in $path/.env"; return 1; }
+    db="$(project_db_value "$path" "$eng")" || { err "Check DB_DATABASE, DATABASE_URL and the local database engine for $path."; return 1; }
     mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
     file="$BACKUP_DIR/${db}-$(date +%F_%H%M%S).sql.gz"
     # never overwrite an existing dump (for example the very file that is about to be restored)
     [ ! -e "$file" ] || file="$BACKUP_DIR/${db}-$(date +%F_%H%M%S)-$$.sql.gz"
     info "Dumping database '$db'..."
-    dbx_dump "$eng" "$db" | gzip > "$file"
-    if [ "${PIPESTATUS[0]}" -eq 0 ] && [ -s "$file" ]; then
+    if dbx_dump "$eng" "$db" --events | gzip > "$file" && bk_check_dump "$file"; then
         ok "Backup saved: $file ($(du -h "$file" | cut -f1))"
     else
         rm -f "$file"; err "Backup failed."; return 1
@@ -4224,23 +4294,45 @@ bk_prune_local() {
 
 bk_run_inner() {
     local run dir fail=0 p dom db use_db f rh size ssh_state="off" s3_state="off" eng dbfile
-    local -a items extras
+    local -a items extras=()
+    local tables reason summary="" projects
     run="$(date +%F_%H%M%S)"; dir="$BK_LOCAL_DIR/$run"
-    mkdir -p "$dir"; chmod 700 "$dir"
+    # Leave a failure record if interrupted before the final upload report.
+    printf 'TIME=%s\nRUN=%s\nRESULT=failed\n' "$(date '+%F %H:%M')" "$run" > "$BK_DIR/last_run.txt" || return 1
+    mkdir -m 700 "$dir" || return 1
     echo "[$(date -Is)] Backup $run started (HiDeploy $HIDEPLOY_VERSION)"
 
     # 1) every project: database dump + files
+    projects="$(find "$PROJECTS_DIR" -mindepth 2 -maxdepth 2 -name .deploy.env -printf '%h\n' | sort)" || return 1
+    [ -n "$projects" ] || { echo "No managed projects found."; return 1; }
     while IFS= read -r p; do
         dom="$(basename "$p")"
-        use_db="$( . "$p/.deploy.env" 2>/dev/null; echo "${USE_DATABASE:-yes}" )"
-        db="$(env_get "$p/.env" DB_DATABASE)"
+        use_db="$(kv_get "$p/.deploy.env" USE_DATABASE || true)"
         eng="$(db_engine_of "$p")"
-        dbfile="db-$db.sql.gz.gpg"; [ "$eng" = "postgres" ] && dbfile="db-pg-$db.sql.gz.gpg"
-        if [ "$use_db" = "yes" ] && valid_db_name "$eng" "$db"; then
-            if dbx_dump "$eng" "$db" --events | gzip -c | bk_encrypt "$dir/$dbfile"; then
-                echo "  database $db ($(db_engine_label "$eng")): ok"
+        if [ "$use_db" != no ]; then
+            reason=""
+            if [ "${use_db:-yes}" != yes ] || ! db="$(project_db_value "$p" "$eng")"; then
+                reason="invalid or conflicting database settings"
+            elif ! tables="$(bk_table_count "$eng" "$db")" || [[ ! "$tables" =~ ^[0-9]+$ ]]; then
+                reason="table count failed"
+            elif [ "$tables" = 0 ]; then
+                reason="zero tables"
             else
-                echo "  database $db ($(db_engine_label "$eng")): FAILED"; fail=$((fail+1)); rm -f "$dir/$dbfile"
+                dbfile="db-$db.sql.gz.gpg"; [ "$eng" = postgres ] && dbfile="db-pg-$db.sql.gz.gpg"
+                if [ -e "$dir/$dbfile" ]; then
+                    reason="duplicate backup target"
+                elif dbx_dump "$eng" "$db" --events | gzip -c | bk_encrypt "$dir/$dbfile" && bk_check_dump "$dir/$dbfile" "$tables"; then
+                    echo "  database $db ($eng): ok ($tables tables, $(stat -c %s "$dir/$dbfile") bytes)"
+                    summary+="$dom: $tables tables ($(du -h "$dir/$dbfile" | cut -f1)) "
+                else
+                    reason="dump or integrity check failed"
+                    rm -f "$dir/$dbfile"
+                fi
+            fi
+            if [ -n "$reason" ]; then
+                echo "  database $dom ($eng): FAILED ($reason)"
+                summary="$dom: FAILED ($reason) $summary"
+                fail=$((fail+1))
             fi
         fi
         if [ "$(bk_val INCLUDE_FILES yes)" = "yes" ]; then
@@ -4256,7 +4348,7 @@ bk_run_inner() {
                 fi
             fi
         fi
-    done < <(find "$PROJECTS_DIR" -mindepth 2 -maxdepth 2 -name .deploy.env -printf '%h\n' 2>/dev/null | sort)
+    done <<< "$projects"
 
     # 2) server configuration (the passphrase and destination keys are deliberately NOT included)
     extras=()
@@ -4285,7 +4377,8 @@ bk_run_inner() {
     if ! ls "$dir"/*.gpg >/dev/null 2>&1; then
         echo "  nothing was backed up"; fail=$((fail+1))
     else
-        ( cd "$dir" && sha256sum -- *.gpg > SHA256SUMS )
+        ( cd "$dir" && sha256sum -- *.gpg > SHA256SUMS && sha256sum -c --quiet SHA256SUMS ) || return 1
+        if [ "$fail" -ne 0 ]; then echo '# INCOMPLETE BACKUP' >> "$dir/SHA256SUMS" || return 1; fi
     fi
     size="$(du -sh "$dir" 2>/dev/null | cut -f1)"
 
@@ -4303,12 +4396,15 @@ bk_run_inner() {
     fi
 
     # 4) retention
-    bk_prune_local
-    if [ "$ssh_state" = "ok" ]; then bk_prune_ssh; fi
-    if [ "$s3_state" = "ok" ]; then bk_prune_s3; fi
+    if [ "$fail" -eq 0 ]; then
+        bk_prune_local
+        if [ "$ssh_state" = "ok" ]; then bk_prune_ssh; fi
+        if [ "$s3_state" = "ok" ]; then bk_prune_s3; fi
+    fi
 
     {
         echo "TIME=$(date '+%F %H:%M')"; echo "RUN=$run"
+        echo "DATABASES=$summary"
         if [ "$fail" -eq 0 ]; then echo "RESULT=ok"; else echo "RESULT=failed"; fi
         echo "SIZE=$size"; echo "SSH=$ssh_state"; echo "S3=$s3_state"
     } > "$BK_DIR/last_run.txt"
@@ -4397,6 +4493,7 @@ bk_status() {
     printf '  Project files:       %s\n' "$([ "$(bk_val INCLUDE_FILES yes)" = yes ] && echo "included" || echo "not included")"
     if mail_installed; then printf '  Mailboxes:           %s\n' "$([ "$(bk_val INCLUDE_MAIL yes)" = yes ] && echo "included" || echo "not included (Email menu, option 9)")"; fi
     if [ -f "$BK_DIR/last_run.txt" ]; then
+        printf '  Databases:           %s\n' "$(kv_get "$BK_DIR/last_run.txt" DATABASES)"
         printf '  Last run:            %s - %s (%s, SSH: %s, S3: %s)\n' "$(kv_get "$BK_DIR/last_run.txt" TIME)" \
             "$(kv_get "$BK_DIR/last_run.txt" RESULT)" "$(kv_get "$BK_DIR/last_run.txt" SIZE)" \
             "$(kv_get "$BK_DIR/last_run.txt" SSH)" "$(kv_get "$BK_DIR/last_run.txt" S3)"
@@ -4443,9 +4540,10 @@ bk_choose_source_host() {
 }
 
 bk_restore_from_run() {
-    local run="$1" dir="$BK_LOCAL_DIR/$1" f dbname proj p tmp choice i=1
+    local run="$1" dir="$BK_LOCAL_DIR/$1" f dbname proj p tmp choice eng=mariadb rc i=1
     local -a dbs=() projs=()
     if [ -f "$dir/SHA256SUMS" ]; then
+        if grep -qx '# INCOMPLETE BACKUP' "$dir/SHA256SUMS"; then warn "Partial backup: some items failed."; fi
         if ( cd "$dir" && sha256sum -c SHA256SUMS --quiet ); then ok "Integrity check passed."; else err "Integrity check FAILED: this backup is damaged."; return 1; fi
     else
         warn "No SHA256SUMS file: cannot verify integrity."
@@ -4458,10 +4556,17 @@ bk_restore_from_run() {
     read -r -p "${C_YELLOW}Select a database to restore: ${C_RESET}" choice
     [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#dbs[@]}" ] || { info "Cancelled."; return 0; }
     f="${dbs[$((choice-1))]}"; dbname="${f#db-}"; dbname="${dbname%.sql.gz.gpg}"
+    if [[ "$dbname" == pg-* ]]; then eng=postgres; dbname="${dbname#pg-}"; fi
+    valid_db_name "$eng" "$dbname" || { err "Invalid backup name."; return 1; }
     proj=""
     mapfile -t projs < <(find "$PROJECTS_DIR" -mindepth 2 -maxdepth 2 -name .deploy.env -printf '%h\n' 2>/dev/null | sort)
     for p in "${projs[@]}"; do
-        if [ "$(env_get "$p/.env" DB_DATABASE)" = "$dbname" ]; then proj="$p"; break; fi
+        [ "$(db_engine_of "$p")" = "$eng" ] || continue
+        [ "$(kv_get "$p/.deploy.env" USE_DATABASE)" != no ] || continue
+        if [ "$(project_db_value "$p" "$eng")" = "$dbname" ]; then
+            [ -z "$proj" ] || { err "Multiple projects use this database. Restore from the project menu."; return 1; }
+            proj="$p"
+        fi
     done
     if [ -z "$proj" ]; then
         warn "No project on this server uses the database '$dbname'."
@@ -4474,8 +4579,13 @@ bk_restore_from_run() {
     if ! bk_decrypt "$dir/$f" "$tmp/restore.sql.gz"; then
         err "Decryption failed (wrong passphrase, or the file is damaged)."; rm -rf "$tmp"; return 1
     fi
-    project_restore_db "$proj" "$tmp/restore.sql.gz"
+    if ! bk_check_dump "$tmp/restore.sql.gz"; then
+        err "Invalid or empty database backup. No changes made."
+        rm -rf "$tmp"; return 1
+    fi
+    project_restore_db "$proj" "$tmp/restore.sql.gz"; rc=$?
     rm -rf "$tmp"
+    return "$rc"
 }
 
 bk_restore_menu() {
@@ -8348,9 +8458,9 @@ nf_emit_backup() {
     [ "$rc" -eq 75 ] && return 0                                 # another backup was already running: not a failure
     if [ "$rc" -eq 0 ]; then
         detail="$(kv_get "$BK_DIR/last_run.txt" SIZE) - SSH: $(kv_get "$BK_DIR/last_run.txt" SSH), S3: $(kv_get "$BK_DIR/last_run.txt" S3)"
-        nf_emit backup_ok "DETAIL=$detail"
+        nf_emit backup_ok "DETAIL=$detail $(kv_get "$BK_DIR/last_run.txt" DATABASES)"
     else
-        nf_emit backup_fail "DETAIL=The backup ended with problems (exit code $rc)."
+        nf_emit backup_fail "DETAIL=Backup error $rc. $(kv_get "$BK_DIR/last_run.txt" DATABASES)"
     fi
     nf_kick
 }

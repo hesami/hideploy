@@ -537,3 +537,11 @@ MIT, see [LICENSE](LICENSE).
 ## Author
 
 Built and maintained by [@hesami](https://github.com/hesami).
+
+## Database backup checks
+
+For a managed database, set `USE_DATABASE=yes` and the matching `DB_ENGINE` in `.deploy.env`. Older projects default to MariaDB. HiDeploy reads `DB_DATABASE` or a local `DATABASE_URL` from `.env`. URL parsing requires Python 3. The URL must point to the shared database container and agree with the configured engine and database name. Use `USE_DATABASE=no` only for projects that do not need a managed database backup.
+
+Check the per-project results in the backup log and status menu. An unresolved database, zero base tables, a failed dump or a failed verification marks the run as failed. Valid files still upload. A partial set has an incomplete marker in `SHA256SUMS`, and retention is skipped on failed runs. Investigate failures promptly to avoid accumulating backups. A successful checksum alone cannot establish that every expected database exists.
+
+Keep the encryption passphrase and storage credentials separately. Regularly download a backup and restore into an isolated database, then verify the expected schemas and data. Store source repositories and externally hosted media separately.
