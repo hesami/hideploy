@@ -2617,7 +2617,7 @@ is_node_project() {
 tpl_microservice_dockerfile() {
     local lock install
     case "$1" in
-        pnpm) lock="pnpm-lock.yaml"; install="(command -v corepack || npm install -g corepack) && corepack enable && pnpm install --frozen-lockfile --prod" ;;
+        pnpm) lock="pnpm-lock.yaml pnpm-workspace.yaml*"; install="(command -v corepack || npm install -g corepack) && corepack enable && pnpm install --frozen-lockfile --prod" ;;
         yarn) lock="yarn.lock"; install="(command -v yarn || npm install -g yarn@1) && yarn install --frozen-lockfile --production" ;;
         *) lock="package-lock.json"; install="npm ci --omit=dev --no-audit --no-fund" ;;
     esac
@@ -2696,7 +2696,7 @@ tpl_next_dockerfile() {
     local pm="${1:-pnpm}" setup lock install build cache
     case "$pm" in
         pnpm) setup=$'ENV PNPM_HOME=/pnpm\nENV PATH=$PNPM_HOME:$PATH\nENV npm_config_store_dir=/pnpm/store\nRUN (command -v corepack || npm install -g corepack) && corepack enable'
-              lock="pnpm-lock.yaml* .npmrc*"; install="pnpm install --frozen-lockfile"; build="pnpm run build"; cache="/pnpm/store" ;;
+              lock="pnpm-lock.yaml* pnpm-workspace.yaml* .npmrc*"; install="pnpm install --frozen-lockfile"; build="pnpm run build"; cache="/pnpm/store" ;;
         yarn) setup="RUN (command -v corepack || npm install -g corepack) && corepack enable"
               lock="yarn.lock* .yarnrc* .yarnrc.yml*"; install="yarn install --frozen-lockfile"; build="yarn build"; cache="/usr/local/share/.cache/yarn" ;;
         *)    pm="npm"; setup="# npm comes with the Node image"
