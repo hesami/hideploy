@@ -870,6 +870,14 @@ run_all_prepare() {
 # ============================================================================
 
 step_nginx_install() {
+    install_shared_nginx || return 1
+    if [ -s "$INFRA_DIR/webhook-relay/settings" ]; then
+        info "Restoring the configured private webhook relay"
+        webhook_relay restore || { err "Check DualPath pairing, Docker network and edge DNS."; return 1; }
+    fi
+}
+
+install_shared_nginx() {
     section "Install shared nginx container"
     explain \
         "One nginx container receives ALL web traffic (ports 80/443) and forwards each domain" \
@@ -10533,6 +10541,169 @@ menu_services() {
     done
 }
 
+# Fixed routes on both hops. Never proxy arbitrary application paths.
+relay_locations() {
+    local target="$1" profile="$2"
+    cat <<NGINX
+    client_max_body_size 2m;
+    proxy_http_version 1.1;
+    proxy_set_header Connection close;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_set_header Forwarded "";
+    proxy_set_header X-Forwarded-Host \$host;
+    proxy_next_upstream off;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 30s;
+    location ~ ^/api/webhooks/repositories/[a-zA-Z0-9_-]+$ {
+        if (\$request_method != POST) { return 405; }
+        if (\$request_uri !~ ^/api/webhooks/repositories/[a-zA-Z0-9_-]+$) { return 404; }
+        proxy_pass $target;
+    }
+NGINX
+    if [ "$profile" = with-telegram ]; then
+        cat <<NGINX
+    location = /api/telegram/webhook {
+        if (\$request_method != POST) { return 405; }
+        if (\$request_uri != /api/telegram/webhook) { return 404; }
+        client_max_body_size 64k;
+        proxy_pass $target;
+    }
+NGINX
+    fi
+    echo '    location / { return 404; }'
+}
+
+relay_origin() {
+    local app="$1" profile="$2" dir="$INFRA_DIR/webhook-relay"
+    [[ "$app" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*:[1-9][0-9]{0,4}$ ]] && (( ${app##*:} <= 65535 )) || return 1
+    [[ "${app%:*}" =~ [a-zA-Z] ]] || return 1
+    # The project may still be offline during disaster recovery. nginx resolves it at request time.
+    if [ ! -s "$dir/settings" ]; then
+        docker inspect --type container "${app%:*}" >/dev/null || return 1
+    fi
+    mkdir -p "$dir" || return 1
+    {
+        echo 'server {'
+        echo '    listen 8080;'
+        echo '    resolver 127.0.0.11 valid=10s ipv6=off;'
+        echo "    set \$backend http://$app;"
+        relay_locations '$backend' "$profile"
+        echo '}'
+    } > "$dir/relay.conf.new" || return 1
+    docker run --rm --network none -v "$dir/relay.conf.new:/etc/nginx/conf.d/default.conf:ro" "$NGINX_IMAGE" nginx -t || return 1
+    if cmp -s "$dir/relay.conf.new" "$dir/relay.conf"; then
+        rm -f "$dir/relay.conf.new"
+    else
+        mv "$dir/relay.conf.new" "$dir/relay.conf" || return 1
+    fi
+    local digest
+    digest=$(sha256sum "$dir/relay.conf") || return 1
+    cat > "$dir/compose.yaml" <<YAML
+services:
+  origin:
+    image: $NGINX_IMAGE
+    restart: unless-stopped
+    labels: ["hideploy.relay.config=${digest%% *}"]
+    ports: ["127.0.0.1:19445:8080"]
+    volumes: ["./relay.conf:/etc/nginx/conf.d/default.conf:ro"]
+    networks: [$NETWORK]
+networks:
+  $NETWORK:
+    external: true
+YAML
+    docker compose -f "$dir/compose.yaml" up -d || return 1
+    curl -sS --retry 5 --retry-all-errors --retry-delay 1 --max-time 3 -o /dev/null http://127.0.0.1:19445/ || return 1
+    dualpath hooks-managed origin
+}
+
+relay_socket() {
+    local uid
+    uid=$(docker exec "$NGINX_CONTAINER" id -u nginx) || return 1
+    [[ "$uid" =~ ^[0-9]+$ ]] && [ -x /usr/lib/systemd/systemd-socket-proxyd ] || return 1
+    cat > /etc/systemd/system/hideploy-hooks.socket <<UNIT
+[Unit]
+Description=HiDeploy private nginx webhook socket
+[Socket]
+ListenStream=$NGINX_DIR/conf.d/.hideploy-hooks.sock
+SocketUser=$uid
+SocketMode=0600
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target
+UNIT
+    cat > /etc/systemd/system/hideploy-hooks.service <<'UNIT'
+[Unit]
+Description=HiDeploy socket to DualPath loopback
+After=dualpath-tools.service
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:19443
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+UNIT
+    systemctl daemon-reload && systemctl enable --now hideploy-hooks.socket
+}
+
+relay_edge() {
+    local domain="$1" profile="$2" conf="$NGINX_DIR/conf.d/$1.conf" tls=0 email
+    valid_domain "$domain" || return 1
+    if [ -e "$conf" ] && ! grep -qx '# HiDeploy webhook edge' "$conf"; then
+        err "Unmanaged vhost exists. Refusing to overwrite it."; return 1
+    fi
+    dualpath hooks-managed edge && relay_socket || return 1
+    if [ -s "$NGINX_DIR/letsencrypt/live/$domain/fullchain.pem" ]; then tls=1; fi
+    {
+        echo '# HiDeploy webhook edge'
+        echo "server { listen 80; server_name $domain;"
+        echo '    location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }'
+        echo '    location / { return 404; } }'
+        if [ "$tls" = 1 ]; then
+            echo "server { listen 443 ssl; server_name $domain;"
+            echo "    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;"
+            echo "    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;"
+            relay_locations 'http://unix:/etc/nginx/conf.d/.hideploy-hooks.sock' "$profile"
+            echo '}'
+        fi
+    } > "$conf.new" || return 1
+    if [ -f "$conf" ]; then cp "$conf" "$conf.prev" || return 1; fi
+    mv "$conf.new" "$conf" || return 1
+    if ! nginx_test_reload; then
+        if [ -f "$conf.prev" ]; then mv "$conf.prev" "$conf"; else rm -f "$conf"; fi
+        return 1
+    fi
+    rm -f "$conf.prev"
+    if [ "$tls" = 0 ]; then
+        email=$(cfg_get ADMIN_EMAIL || true)
+        [ -n "$email" ] || { err "Set ADMIN_EMAIL first."; return 1; }
+        certbot_run certonly --webroot -w /var/www/certbot -d "$domain" --email "$email" --agree-tos --no-eff-email --non-interactive &&
+            [ -s "$NGINX_DIR/letsencrypt/live/$domain/fullchain.pem" ] && relay_edge "$domain" "$profile"
+        return $?
+    fi
+}
+
+webhook_relay() {
+    local role="${1:-}" target="${2:-}" profile="${3:-repositories}" dir="$INFRA_DIR/webhook-relay"
+    if [ "$role" = restore ]; then
+        read -r role target profile < "$dir/settings" || return 1
+    fi
+    [[ "$profile" = repositories || "$profile" = with-telegram ]] || return 1
+    dualpath --help | grep -q hooks-managed || { err "Install DualPath with hooks-managed support first."; return 1; }
+    if [ -f "$dir/settings" ] && [ "$(cut -d ' ' -f1 "$dir/settings")" != "$role" ]; then
+        err "Wrong relay role for these backups."; return 1
+    fi
+    case "$role" in
+        origin) relay_origin "$target" "$profile" || return 1 ;;
+        edge) relay_edge "$target" "$profile" || return 1 ;;
+        *) err "Expected origin CONTAINER:PORT, edge DOMAIN or restore"; return 1 ;;
+    esac
+    mkdir -p "$dir" && printf '%s %s %s\n' "$role" "$target" "$profile" > "$dir/settings"
+}
+
 usage() {
     cat <<EOF
 HiDeploy $HIDEPLOY_VERSION — deploy Laravel, Next.js and Node.js microservice projects from GitLab to your own server
@@ -10542,6 +10713,9 @@ Usage:
   hideploy --version       show the installed version
   hideploy --help          show this help
   sudo hideploy update     install the latest GitHub release (${HIDEPLOY_REPO})
+  sudo hideploy webhook-relay origin CONTAINER:PORT [with-telegram]
+  sudo hideploy webhook-relay edge DOMAIN [with-telegram]
+  sudo hideploy webhook-relay restore
   sudo hideploy backup-run run one backup now (this is what the nightly job calls)
   sudo hideploy cleanup-run run the safe disk cleanup now (the weekly job calls this)
   sudo hideploy security-check  print the security report (firewall, fail2ban, updates, SSH, ports, files)
@@ -10558,6 +10732,11 @@ main() {
         update)
             [ "$EUID" -eq 0 ] || { err "Run as root: sudo hideploy update"; exit 1; }
             curl -fsSL "https://raw.githubusercontent.com/${HIDEPLOY_REPO}/main/install.sh" | bash
+            exit $? ;;
+        webhook-relay)
+            [ "$EUID" -eq 0 ] || { err "Run as root"; exit 1; }
+            shift
+            webhook_relay "$@"
             exit $? ;;
         backup-run)
             [ "$EUID" -eq 0 ] || { echo "Run as root: sudo hideploy backup-run" >&2; exit 1; }

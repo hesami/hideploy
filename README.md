@@ -545,3 +545,30 @@ For a managed database, set `USE_DATABASE=yes` and the matching `DB_ENGINE` in `
 Check the per-project results in the backup log and status menu. An unresolved database, zero base tables, a failed dump or a failed verification marks the run as failed. Valid files still upload. A partial set has an incomplete marker in `SHA256SUMS`, and retention is skipped on failed runs. Investigate failures promptly to avoid accumulating backups. A successful checksum alone cannot establish that every expected database exists.
 
 Keep the encryption passphrase and storage credentials separately. Regularly download a backup and restore into an isolated database, then verify the expected schemas and data. Store source repositories and externally hosted media separately.
+
+### Private repository webhook relay
+
+Requires paired DualPath hosts with `hooks-managed` support, Docker, the shared
+nginx service and a dedicated DNS name pointing directly to the edge. Use the
+same profile on both hosts. Omit `with-telegram` for repositories only.
+
+```sh
+# Iran, after deploying the app
+sudo hideploy webhook-relay origin my-app:3000 with-telegram
+# Turkey, after configuring ADMIN_EMAIL and DNS or provisioning a certificate
+sudo hideploy webhook-relay edge hooks.example.org with-telegram
+```
+
+Only POST /api/webhooks/repositories/<id> and optionally POST /api/telegram/webhook
+are forwarded. The app must authenticate each request. Use one origin/edge pair
+per installation. A first activation briefly restarts DualPath. No public TCP
+forwarding is required. Existing unmanaged nginx sites are never replaced.
+
+For migration, install compatible scripts, pair DualPath on the new machines,
+restore each host's own encrypted server-config archive including infrastructure,
+then use Shared Services → Install nginx. It replays the saved relay settings
+and recreates the local backend or systemd socket. To rerun separately use
+`sudo hideploy webhook-relay restore`. DNS and DualPath pairing are external
+prerequisites. Verify the certificate, test HTTPS with curl --resolve before
+cutover, update DNS and verify real provider deliveries. Keep the old host
+until DNS propagation completes. Use the edge's HiDeploy SSL renewal schedule.
