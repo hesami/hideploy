@@ -212,7 +212,7 @@ The server uses **one SSH key** for all projects. Add it as a read-only *Deploy 
 | Shared Redis (optional) | `/var/www/infrastructure/redis` |
 | Weekly cleanup schedule / log | `/etc/cron.d/hideploy-cleanup` / `/var/log/hideploy-cleanup.log` |
 | Generated project files | `/root/hideploy-templates/<domain>` |
-| SSL renewal | `/usr/local/bin/hideploy-renew-ssl` + `/etc/cron.d/hideploy-ssl-renew` (daily 03:17) |
+| SSL renewal | `/usr/local/bin/hideploy-renew-ssl` + `/etc/cron.d/hideploy-ssl-renew` (daily 03:17 Asia/Tehran) |
 | Mail server: config (accounts, aliases, DKIM keys) / messages | `/var/www/infrastructure/mail/config` / `/var/www/infrastructure/mail/data` |
 | Webmail (optional) | `/var/www/infrastructure/webmail` |
 | PostgreSQL (optional) | `/var/www/infrastructure/postgres` (volume `postgres_data`) |
@@ -334,7 +334,7 @@ The menu shows the disk usage in the status table (yellow from 80%, red from 90%
 
 - **Safe cleanup:** unused Docker images, old build cache, system logs above 200 MB, package cache and Laravel logs older than 14 days. It never touches Docker volumes (your databases), running containers, project code or `.env` files.
 - **Deep cleanup:** removes all Docker images no container uses (slower next deploy or backup, because tools are downloaded again).
-- Large log files, old manual database backups, and an optional **weekly automatic safe cleanup** (Sundays 04:10, log in `/var/log/hideploy-cleanup.log`).
+- Large log files, old manual database backups, and an optional **weekly automatic safe cleanup** (Sundays 04:10 Asia/Tehran, log in `/var/log/hideploy-cleanup.log`).
 
 Every successful deployment also removes the dangling images it leaves behind.
 
@@ -581,11 +581,14 @@ Docker and /usr/local/bin/hideploy. Include /app/hideploy.jobs in the final
 image and supply CRON_SECRET and PORT (default 3000) at runtime. Example:
 
 ```text
-# minute hour job (UTC)
+TZ=Asia/Tehran
+# minute hour job
 * * queue
 */15 * reports
 30 5 digest
 ```
+
+Use the first line exactly as shown for Tehran time. Legacy files without a timezone retain UTC. Backups, certificate renewal and weekly cleanup use Asia/Tehran independently of the system timezone. After upgrading, run `sudo hideploy schedule restore` to rewrite enabled cron entries using their configured wall times. Check whether today’s scheduled time has already passed before switching.
 
 Minutes accept 0–59, * or */N for N in 2,3,4,5,6,10,12,15,20,30.
 Hours accept 0–23 or *. Use unpadded numbers. List up to 32 unique lowercase

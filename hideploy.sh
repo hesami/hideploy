@@ -871,7 +871,7 @@ run_all_prepare() {
 
 step_nginx_install() {
     install_shared_nginx || return 1
-    if [ -d "$JOBS_DIR" ]; then jobs_install || return 1; fi
+    refresh_schedules || return 1
     if [ -s "$INFRA_DIR/webhook-relay/settings" ]; then
         info "Restoring the configured private webhook relay"
         webhook_relay restore || { err "Check DualPath pairing, Docker network and edge DNS."; return 1; }
@@ -1028,10 +1028,30 @@ EOF
     fi
 }
 
+# Debian cron uses host time for its fields. Check the Tehran clock in the
+# child shell instead, including the weekday when the UTC date differs.
+timed_cron() {
+    local file="$1" at="$2" day="$3" command="$4" log="$5" tmp
+    [[ "$at" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ && "$day" =~ ^[0-6*]$ ]] || return 1
+    [[ -r /usr/share/zoneinfo/Asia/Tehran && "$command" =~ ^/[a-zA-Z0-9_./-]+(\ (backup-run|cleanup-run))?$ ]] || return 1
+    tmp=$(mktemp "$file.XXXXXX") || return 1
+    {
+        printf '%s\n' 'SHELL=/bin/bash' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' 'TZ=Asia/Tehran'
+        echo "* * * * * root [[ \$(date +\\%w-\\%H:\\%M) == $day-$at ]] || exit 0; exec $command >> $log 2>&1"
+    } > "$tmp" && chmod 644 "$tmp" && mv "$tmp" "$file"
+}
+
+refresh_schedules() {
+    if bk_enabled; then bk_write_cron || return 1; fi
+    if renew_enabled; then timed_cron "$RENEW_CRON" 03:17 '*' "$RENEW_SCRIPT" "$RENEW_LOG" || return 1; fi
+    if cleanup_enabled; then timed_cron "$CLEANUP_CRON" 04:10 0 "$(hideploy_self) cleanup-run" "$CLEANUP_LOG" || return 1; fi
+    if [[ -d "$JOBS_DIR" ]]; then jobs_install || return 1; fi
+}
+
 step_renew_enable() {
     section "Enable automatic SSL renewal"
     explain \
-        "Creates a daily job (03:17) that renews certificates expiring in less than 30 days" \
+        "Creates a daily job (03:17 Asia/Tehran) that renews certificates expiring in less than 30 days" \
         "and reloads nginx. Running it daily is safe; certbot skips certificates that are not due."
     [ -d "$NGINX_DIR" ] || { err "Install nginx first."; return 1; }
     cat > "$RENEW_SCRIPT" <<'EOF'
@@ -1058,9 +1078,7 @@ EOF
            -e "s|__NGINX_CONTAINER__|$NGINX_CONTAINER|g" -e "s|__MAIL_CONTAINER__|$MAIL_CONTAINER|g" \
            -e "s|__NOTIFY_SPOOL__|$NOTIFY_SPOOL|g" -e "s|__RENEW_LOG__|$RENEW_LOG|g" "$RENEW_SCRIPT"
     chmod 755 "$RENEW_SCRIPT"
-    printf 'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n17 3 * * * root %s >> %s 2>&1\n' \
-        "$RENEW_SCRIPT" "$RENEW_LOG" > "$RENEW_CRON"
-    chmod 644 "$RENEW_CRON"
+    timed_cron "$RENEW_CRON" 03:17 '*' "$RENEW_SCRIPT" "$RENEW_LOG" || return 1
     ok "Auto-renew enabled. Log file: $RENEW_LOG"
     next_steps "Shared services are ready. Go to main menu 3) / 4) to prepare and deploy a project."
 }
@@ -1746,7 +1764,7 @@ ssl_list() {
     done
     [ "$found" -eq 1 ] || info "No certificates yet."
     echo ""
-    printf 'Auto-renew: %s\n' "$(renew_enabled && echo "ENABLED (daily 03:17, log: $RENEW_LOG)" || echo "DISABLED")"
+    printf 'Auto-renew: %s\n' "$(renew_enabled && echo "ENABLED (daily 03:17 Asia/Tehran, log: $RENEW_LOG)" || echo "DISABLED")"
 }
 
 menu_ssl() {
@@ -4442,21 +4460,18 @@ backup_run_core() {
 # ---------- schedule, status, on/off --------------------------------------
 
 bk_write_cron() {
-    local t hh mm self
-    t="$(bk_val TIME 02:30)"; hh="${t%%:*}"; mm="${t##*:}"
-    hh=$((10#$hh)); mm=$((10#$mm))
+    local t self
+    t="$(bk_val TIME 02:30)"
     self="$(command -v hideploy 2>/dev/null || true)"; [ -n "$self" ] || self="/usr/local/bin/hideploy"
     [ -x "$self" ] || { err "hideploy is not installed at $self. Install it first with install.sh."; return 1; }
-    printf 'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n%s %s * * * root %s backup-run >> %s 2>&1\n' \
-        "$mm" "$hh" "$self" "$BK_LOG" > "$BK_CRON"
-    chmod 644 "$BK_CRON"
+    timed_cron "$BK_CRON" "$t" '*' "$self backup-run" "$BK_LOG" || return 1
     write_logrotate
 }
 
 bk_cfg_schedule() {
     section "Schedule and retention"
     local t lk rk inc incdef
-    while true; do ask "Daily backup time (24h HH:MM, server time)" "$(bk_val TIME 02:30)" t; [[ "$t" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] && break; err "Use HH:MM, for example 02:30."; done
+    while true; do ask "Daily backup time (24h HH:MM, Asia/Tehran)" "$(bk_val TIME 02:30)" t; [[ "$t" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] && break; err "Use HH:MM, for example 02:30."; done
     while true; do ask "Keep copies ON THIS SERVER for how many days" "$(bk_val LOCAL_KEEP_DAYS 7)" lk; [[ "$lk" =~ ^[0-9]+$ ]] && [ "$lk" -ge 1 ] && break; err "Enter a number of days (1 or more)."; done
     while true; do ask "Keep copies on the REMOTE destinations for how many days" "$(bk_val REMOTE_KEEP_DAYS 30)" rk; [[ "$rk" =~ ^[0-9]+$ ]] && [ "$rk" -ge 1 ] && break; err "Enter a number of days (1 or more)."; done
     if [ "$(bk_val INCLUDE_FILES yes)" = "yes" ]; then incdef="y"; else incdef="n"; fi
@@ -4469,7 +4484,7 @@ bk_cfg_schedule() {
 bk_toggle() {
     section "Nightly backup on/off"
     if bk_enabled; then
-        ok "The nightly backup is ON (every day at $(bk_val TIME 02:30))."
+        ok "The nightly backup is ON (every day at $(bk_val TIME 02:30) Asia/Tehran)."
         if confirm "Turn it OFF?" n; then rm -f "$BK_CRON"; warn "Nightly backup is OFF. Your data is no longer being backed up automatically."; fi
         return 0
     fi
@@ -4479,7 +4494,7 @@ bk_toggle() {
         confirm "Turn it on anyway?" n || return 0
     fi
     bk_write_cron || return 1
-    ok "The nightly backup is ON: every day at $(bk_val TIME 02:30). Log: $BK_LOG"
+    ok "The nightly backup is ON: every day at $(bk_val TIME 02:30) Asia/Tehran. Log: $BK_LOG"
     next_steps "Run option 6 once now to confirm everything works end to end."
 }
 
@@ -4488,7 +4503,7 @@ bk_status() {
     local n size pre
     n="$(ls -1 "$BK_LOCAL_DIR" 2>/dev/null | grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$')"
     size="$(du -sh "$BK_LOCAL_DIR" 2>/dev/null | cut -f1)"
-    printf '  Nightly backup:      %s\n' "$(bk_enabled && echo "ON, every day at $(bk_val TIME 02:30)" || echo OFF)"
+    printf '  Nightly backup:      %s\n' "$(bk_enabled && echo "ON, every day at $(bk_val TIME 02:30) Asia/Tehran" || echo OFF)"
     printf '  Encryption:          %s\n' "$(bk_has_pass && echo "passphrase is set" || echo "NOT SET (option 2)")"
     printf '  Local copies:        %s backup(s), %s, kept %s days (%s)\n' "${n:-0}" "${size:-0}" "$(bk_val LOCAL_KEEP_DAYS 7)" "$BK_LOCAL_DIR"
     if bk_dest_ssh; then printf '  SSH server:          %s@%s:%s/%s/  (kept %s days)\n' "$(bk_get SSH_USER)" "$(bk_get SSH_HOST)" "$(bk_get SSH_PATH)" "$(bk_host)" "$(bk_val REMOTE_KEEP_DAYS 30)"
@@ -4822,16 +4837,15 @@ cleanup_old_manual_backups() {
 cleanup_toggle() {
     local self
     if cleanup_enabled; then
-        ok "Weekly automatic safe cleanup is ON (Sundays 04:10)."
+        ok "Weekly automatic safe cleanup is ON (Sundays 04:10 Asia/Tehran)."
         confirm "Turn it OFF?" n && { rm -f "$CLEANUP_CRON"; ok "Turned off."; }
         return 0
     fi
-    explain "Runs the SAFE cleanup (option 1) every Sunday at 04:10 and writes a log to $CLEANUP_LOG."
+    explain "Runs the SAFE cleanup (option 1) every Sunday at 04:10 Asia/Tehran and writes a log to $CLEANUP_LOG."
     confirm "Turn on the weekly automatic cleanup?" y || return 0
     self="$(hideploy_self)"
     [ -x "$self" ] || { err "hideploy is not installed at $self. Install it first with install.sh."; return 1; }
-    printf 'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n10 4 * * 0 root %s cleanup-run >> %s 2>&1\n' "$self" "$CLEANUP_LOG" > "$CLEANUP_CRON"
-    chmod 644 "$CLEANUP_CRON"
+    timed_cron "$CLEANUP_CRON" 04:10 0 "$self cleanup-run" "$CLEANUP_LOG" || return 1
     write_logrotate
     ok "Weekly automatic cleanup is ON."
 }
@@ -10748,7 +10762,16 @@ jobs_manifest() {
         if (!process.env.CRON_SECRET?.trim() || !fs.statSync(path).isFile() || fs.statSync(path).size > 8192) process.exit(1);
         process.stdout.write(fs.readFileSync(path));
     ' | head -c 8193) || return 1
-    (( ${#raw} <= 8192 )) && jobs_parse <<< "$raw"
+    (( ${#raw} <= 8192 )) || return 1
+    # Images shipped before timezone support used UTC without a directive.
+    if [[ "$raw" == $'TZ=Asia/Tehran\n'* ]]; then
+        [[ -r /usr/share/zoneinfo/Asia/Tehran ]] || return 1
+        echo 'TZ=Asia/Tehran'
+        raw=${raw#*$'\n'}
+    else
+        echo 'TZ=UTC'
+    fi
+    jobs_parse <<< "$raw"
 }
 
 jobs_request() {
@@ -10809,9 +10832,14 @@ jobs_project() {
         return 1
     fi
     if [[ -e "$JOBS_DIR/$domain/_manifest.failed" ]]; then jobs_report "$domain" _manifest OK; fi
+    local clock="$2"
+    if [[ "$manifest" == TZ=Asia/Tehran* ]]; then
+        clock=$(TZ=Asia/Tehran date -d "@$3" +%Y%m%d%H%M) || return 1
+    fi
+    manifest=${manifest#*$'\n'}
     while read -r minute hour job; do
-        jobs_due "$minute" "$hour" "$2" "$3" || continue
-        jobs_run "$domain" "$id" "$job" "$4" &
+        jobs_due "$minute" "$hour" "$((10#${clock:10:2}))" "$((10#${clock:8:2}))" || continue
+        jobs_run "$domain" "$id" "$job" "$2" &
         children+=("$!")
     done <<< "$manifest"
     for pid in "${children[@]}"; do wait "$pid" || rc=1; done
@@ -10819,14 +10847,15 @@ jobs_project() {
 }
 
 jobs_tick() {
-    local file domain slot rc=0 pid
+    local file domain slot epoch rc=0 pid
     local -a children=()
-    slot=$(date -u +%Y%m%d%H%M)
+    epoch=$(date +%s)
+    slot=$(date -u -d "@$epoch" +%Y%m%d%H%M) || return 1
     for file in "$JOBS_DIR"/*/enabled; do
         [[ -f "$file" ]] || continue
         domain=$(basename "$(dirname "$file")")
         valid_domain "$domain" || continue
-        jobs_project "$domain" "$((10#${slot:10:2}))" "$((10#${slot:8:2}))" "$slot" &
+        jobs_project "$domain" "$slot" "$epoch" &
         children+=("$!")
     done
     for pid in "${children[@]}"; do wait "$pid" || rc=1; done
@@ -10844,11 +10873,11 @@ jobs_install() {
 
 jobs_manage() {
     local action="${1:-}" domain="${2:-}" container manifest
-    if [[ "$action" = restore ]]; then jobs_install; return $?; fi
+    if [[ "$action" = restore ]]; then refresh_schedules; return $?; fi
     valid_domain "$domain" || { err "Invalid project domain"; return 1; }
     case "$action" in
         disable) rm -f "$JOBS_DIR/$domain/enabled"; return $? ;;
-        history) journalctl -t hideploy-schedules --no-pager -o short-iso --grep=" ${domain//./\\.} |^${domain//./\\.} " -n 50; return $? ;;
+        history) TZ=Asia/Tehran journalctl -t hideploy-schedules --no-pager -o short-iso --grep=" ${domain//./\\.} |^${domain//./\\.} " -n 50; return $? ;;
         check|enable)
             container=$(kv_get "$PROJECTS_DIR/$domain/.deploy.env" CONTAINER_NAME)
             [[ "$container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]] || { err "Unknown project"; return 1; }
@@ -10869,7 +10898,7 @@ menu_jobs() {
     local domain choice
     section "Scheduled HTTP jobs (Node.js)"
     read -r -p "Project domain: " domain
-    echo "1) Check schedule (UTC)   2) Enable   3) Disable   4) History"
+    echo "1) Check schedule and timezone   2) Enable   3) Disable   4) History"
     read -r -p "Select: " choice
     case "$choice" in
         1) jobs_manage check "$domain" ;;
@@ -10903,6 +10932,7 @@ EOF
 }
 
 main() {
+    export TZ=Asia/Tehran
     load_installed_images
     case "${1:-}" in
         -v|--version|version) echo "HiDeploy $HIDEPLOY_VERSION"; exit 0 ;;

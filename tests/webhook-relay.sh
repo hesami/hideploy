@@ -12,6 +12,7 @@ docker() { :; }
 curl() { :; }
 nginx_test_reload() { :; }
 install_shared_nginx() { :; }
+refresh_schedules() { :; }
 if webhook_relay origin 'localhost:80;bad'; then exit 1; fi
 if webhook_relay origin service:65536; then exit 1; fi
 webhook_relay origin app:3000
