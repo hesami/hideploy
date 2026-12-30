@@ -1559,6 +1559,7 @@ EOF
 # write_vhost DOMAIN CONTAINER MODE(http|https)
 write_vhost() {
     local domain="$1" container="$2" mode="$3" out="$NGINX_DIR/conf.d/$1.conf" root
+    if [ "${4:-laravel}" = "websocket" ]; then ws_vhost "$domain" "$mode"; return; fi
     if [ "${4:-laravel}" = "pma" ]; then write_pma_vhost "$domain" "$mode"; return; fi
     if [ "${4:-laravel}" = "mailweb" ]; then write_mailweb_vhost "$domain" "$mode"; return; fi
     if is_node_project "${4:-laravel}"; then write_next_vhost "$domain" "$container" "$mode" "$4"; return; fi
@@ -5558,6 +5559,235 @@ project_set_upload() {
         warn "nginx now allows $size, but PHP still uses the old limit: this project uses an older template."
         explain "Regenerate the project files (main menu 3), copy them into your project, push and deploy to change PHP too."
     fi
+}
+
+# Shared WebSocket service. Only the client handshake is public.
+ws_vhost() {
+    local domain="$1" mode="$2"
+    {
+        cat <<EOF
+# HiDeploy WebSocket
+server {
+    listen 80;
+    server_name $domain;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }
+    location / { return 404; }
+}
+EOF
+        if [ "$mode" = https ]; then
+            cat <<EOF
+server {
+    listen 443 ssl;
+    server_name $domain;
+    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+EOF
+            cat <<'EOF'
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    location ~ ^/app/[a-zA-Z0-9_-]+$ {
+        if ($request_method != GET) { return 405; }
+        if ($http_upgrade !~* ^websocket$) { return 400; }
+        set $ws_backend http://global-websocket:6001;
+        proxy_pass $ws_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_buffering off;
+    }
+    location / { return 404; }
+}
+EOF
+        fi
+    } > "$NGINX_DIR/conf.d/$domain.conf"
+}
+
+ws_compose_file() {
+    cat <<EOF
+services:
+  websocket:
+    image: $1
+    container_name: global-websocket
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    environment: {PM2_HOME: /tmp/pm2}
+    command: ["--config=/config.json"]
+    volumes:
+      - ./config.json:/config.json:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:6001/ready',r=>process.exit(r.statusCode===200?0:1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+networks:
+  default:
+    external: true
+    name: $NETWORK
+EOF
+}
+
+# The enclosing root-only directory protects the bind mount read by uid 1000.
+ws_apps() {
+    python3 - "$@" <<'PY'
+import json, os, re, secrets, sys
+action, *args = sys.argv[1:]
+field = "appManager.array.apps"
+apps = json.load(open("config.json"))[field] if os.path.isfile("config.json") else []
+if action == "list":
+    print("Projects:", ", ".join(a["id"] for a in apps) or "none")
+    sys.exit()
+name, = args
+if not re.fullmatch("[a-z][a-z0-9_-]{0,62}", name):
+    sys.exit("Use a lowercase project slug starting with a letter (max 63 characters).")
+app = next((a for a in apps if a["id"] == name), None)
+if action == "add":
+    if app:
+        sys.exit("Project already exists.")
+    apps.append(dict(id=name, key=secrets.token_hex(16), secret=secrets.token_hex(32),
+                     enabled=True, enableClientMessages=False))
+elif not app:
+    sys.exit("Unknown project.")
+elif action == "show":
+    print("App ID:", name, "\nKey:", app["key"], "\nSecret:", app["secret"])
+    sys.exit()
+elif action == "remove":
+    apps.remove(app)
+else:
+    sys.exit("Unknown action.")
+with open("config.next", "w") as out:
+    json.dump({field: apps}, out)
+PY
+}
+
+ws_up() {
+    docker compose up -d --force-recreate --wait --wait-timeout 45
+}
+
+ws_manage() (
+    umask 077
+    local action="$1" domain name image conf file
+    local dir="$INFRA_DIR/websocket"
+    local base=quay.io/soketi/soketi:1.6.1-16-alpine
+    if [ "$action" = install ]; then
+        docker_ready && net_exists && container_running "$NGINX_CONTAINER" || { err "Start Docker, the shared network and nginx first."; return 1; }
+        install -d -m 700 "$dir" || return 1
+    fi
+    [ -d "$dir" ] || { err "Install WebSocket first."; return 1; }
+    cd "$dir" || return 1
+    exec 9>.lock || return 1
+    flock -n 9 || { err "Another WebSocket operation is running."; return 1; }
+    domain=$(cat domain 2>/dev/null || true)
+    if [ "$action" = install ]; then
+        warn "The reference Soketi 1.6.1 image uses legacy Node 16. Review the runtime before public deployment."
+        confirm "Proceed with WebSocket setup?" n || return 1
+        if [ -z "$domain" ]; then
+            ask "Dedicated WebSocket domain" "" domain
+            valid_domain "$domain" || { err "Invalid domain."; return 1; }
+            [ ! -e "$NGINX_DIR/conf.d/$domain.conf" ] && [ ! -e "$PROJECTS_DIR/$domain" ] || { err "Domain already in use."; return 1; }
+            printf '%s\n' "$domain" > domain || return 1
+        fi
+        valid_domain "$domain" || { err "Invalid stored domain."; return 1; }
+        conf="$NGINX_DIR/conf.d/$domain.conf"
+        if [ -e "$conf" ] && ! grep -qx '# HiDeploy WebSocket' "$conf"; then
+            err "Refusing to overwrite a different virtual host."; return 1
+        fi
+        if [ ! -f config.json ]; then
+            ask "First project slug" "" name
+            ws_apps add "$name" && chmod 644 config.next && mv config.next config.json || return 1
+        fi
+        if [ ! -f docker-compose.yml ]; then
+            ws_compose_file "$base@sha256:5e45fe1adbf2d4ef8022d0126a3c7e4371b7b08f35784b76a2dc353954ee885c" > compose.next && mv compose.next docker-compose.yml || return 1
+        fi
+        docker compose up -d --wait --wait-timeout 90 || return 1
+        ssl_setup "$domain" global-websocket websocket || return 1
+        ok "Use Show credentials to connect your project."
+        return
+    fi
+    [ -f docker-compose.yml ] && [ -s config.json ] || { err "Finish installation first."; return 1; }
+    case "$action" in
+        status)
+            echo "Domain: $domain"
+            ws_apps list
+            docker compose ps -a
+            container_running global-websocket && docker stats --no-stream global-websocket ;;
+        logs) docker compose logs --tail 80 ;;
+        start) docker compose up -d --wait --wait-timeout 45 ;;
+        stop) confirm "Disconnect all WebSocket projects?" n && docker compose stop ;;
+        show)
+            ws_apps list
+            ask "Project slug" "" name
+            confirm "Reveal the server secret in this terminal?" n || return 1
+            ws_apps show "$name" || return 1
+            echo "Browser: wss://$domain:443   Server: http://global-websocket:6001 ($NETWORK)" ;;
+        add|remove|update)
+            container_running global-websocket || { err "Start WebSocket first."; return 1; }
+            if [ "$action" = update ]; then
+                ask "Soketi image tag (pinned version)" "$base" image
+                [[ "$image" =~ ^quay.io/soketi/soketi:[0-9][a-zA-Z0-9_.-]*$ ]] || { err "Invalid Soketi image."; return 1; }
+                file=docker-compose.yml
+            else
+                ws_apps list
+                ask "Project slug to $action" "" name
+                file=config.json
+            fi
+            confirm "Apply $action and reconnect ALL projects? Removed keys will stop working." n || return 1
+            if [ "$action" = update ]; then
+                docker pull "$image" || return 1
+                image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image") || return 1
+                ws_compose_file "$image" > compose.next || return 1
+                mv compose.next "$file.next" || return 1
+            else
+                ws_apps "$action" "$name" && chmod 644 config.next && mv config.next "$file.next" || return 1
+            fi
+            cp -p "$file" "$file.previous" && mv "$file.next" "$file" || return 1
+            if ! ws_up; then
+                err "Startup failed. Restoring previous settings."
+                mv "$file.previous" "$file" && ws_up || err "Recovery failed. Check WebSocket logs."
+                return 1
+            fi
+            rm -f "$file.previous"
+            ok "WebSocket settings applied." ;;
+    esac
+)
+
+menu_websocket() {
+    local c
+    while true; do
+        banner "Shared WebSocket (Soketi)" "$C_BLUE"
+        echo " 1) Install / retry HTTPS setup"
+        echo " 2) Status, projects and resource usage"
+        echo " 3) Add project"
+        echo " 4) Show credentials"
+        echo " 5) Remove project and revoke keys"
+        echo " 6) Logs"
+        echo " 7) Start"
+        echo " 8) Stop"
+        echo " 9) Update image"
+        echo " 0) Back"
+        read -r -p "Select: " c || return
+        case "$c" in
+            1) run_item ws_manage install ;;
+            2) run_item ws_manage status ;;
+            3) run_item ws_manage add ;;
+            4) run_item ws_manage show ;;
+            5) run_item ws_manage remove ;;
+            6) run_item ws_manage logs ;;
+            7) run_item ws_manage start ;;
+            8) run_item ws_manage stop ;;
+            9) run_item ws_manage update ;;
+            0) return ;;
+            *) err "Invalid option." ;;
+        esac
+    done
 }
 
 # ---------- shared Redis ----------
@@ -10566,6 +10796,7 @@ menu_services() {
         echo " 6) Redis (optional: fast cache, sessions and queues for all projects)"
         echo " 7) PostgreSQL (optional second database server; each project chooses MariaDB or PostgreSQL)"
         echo " 8) Brotli compression (optional: smaller pages, faster loading; nginx image built for you)"
+        echo " 9) WebSocket (optional: shared Soketi, private project credentials)"
         echo " A) Run ALL of the above in order"
         echo " 0) Back"
         read -r -p "Select: " c; echo ""
@@ -10576,6 +10807,7 @@ menu_services() {
             6) menu_redis ;;
             7) run_item step_postgres_install ;;
             8) menu_brotli ;;
+            9) menu_websocket ;;
             [Aa]) run_item run_all_services ;;
             0) return ;;
             *) err "Invalid option."; sleep 1 ;;
@@ -10830,6 +11062,10 @@ dr_rebuild() (
         [ -f "$INFRA_DIR/$sub/docker-compose.yml" ] || continue
         docker compose -f "$INFRA_DIR/$sub/docker-compose.yml" up -d --wait --wait-timeout 180 || exit 1
     done
+    if [ -s "$INFRA_DIR/websocket/docker-compose.yml" ] && [ -s "$INFRA_DIR/websocket/config.json" ]; then
+        chmod 700 "$INFRA_DIR/websocket" || exit 1
+        docker compose -f "$INFRA_DIR/websocket/docker-compose.yml" up -d --wait --wait-timeout 180 || exit 1
+    fi
     egress_manage restore || exit 1
     while read -r dom engine db count image; do
         path="$PROJECTS_DIR/$dom"
