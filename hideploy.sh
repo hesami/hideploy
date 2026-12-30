@@ -11422,6 +11422,26 @@ relay_locations() {
     proxy_next_upstream off;
     proxy_connect_timeout 5s;
     proxy_read_timeout 30s;
+NGINX
+    if [ "$profile" = mcp ]; then
+        cat <<NGINX
+    access_log off;
+    proxy_set_header Cookie "";
+    proxy_hide_header Set-Cookie;
+    proxy_buffering off;
+    proxy_cache off;
+    client_body_buffer_size 32k;
+    location ~ ^/(api/mcp|api/mcp/oauth/token|\.well-known/oauth-authorization-server|\.well-known/oauth-protected-resource/api/mcp)\$ {
+        if (\$request_uri != \$uri) { return 404; }
+        if (\$request_method !~ ^(GET|POST|HEAD|DELETE)\$) { return 405; }
+        client_max_body_size 16k;
+        proxy_pass $target;
+    }
+    location / { return 404; }
+NGINX
+        return
+    fi
+    cat <<NGINX
     location ~ ^/api/webhooks/repositories/[a-zA-Z0-9_-]+$ {
         if (\$request_method != POST) { return 405; }
         if (\$request_uri !~ ^/api/webhooks/repositories/[a-zA-Z0-9_-]+$) { return 404; }
@@ -11442,7 +11462,7 @@ NGINX
 }
 
 relay_origin() {
-    local app="$1" profile="$2" dir="$INFRA_DIR/webhook-relay"
+    local app="$1" profile="$2" dir="$INFRA_DIR/webhook-relay" mcp="${3:-}"
     [[ "$app" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*:[1-9][0-9]{0,4}$ ]] && (( ${app##*:} <= 65535 )) || return 1
     [[ "${app%:*}" =~ [a-zA-Z] ]] || return 1
     # The project may still be offline during disaster recovery. nginx resolves it at request time.
@@ -11456,6 +11476,13 @@ relay_origin() {
         echo '    resolver 127.0.0.11 valid=10s ipv6=off;'
         echo "    set \$backend http://$app;"
         relay_locations '$backend' "$profile"
+        if [ -n "$mcp" ]; then
+            echo '}'
+            echo "server { listen 8080; server_name $mcp;"
+            echo '    resolver 127.0.0.11 valid=10s ipv6=off;'
+            echo "    set \$backend http://$app;"
+            relay_locations '$backend' mcp
+        fi
         echo '}'
     } > "$dir/relay.conf.new" || return 1
     docker run --rm --network none -v "$dir/relay.conf.new:/etc/nginx/conf.d/default.conf:ro" "$NGINX_IMAGE" nginx -t || return 1
@@ -11553,21 +11580,26 @@ relay_edge() {
 }
 
 webhook_relay() {
-    local role="${1:-}" target="${2:-}" profile="${3:-repositories}" dir="$INFRA_DIR/webhook-relay"
+    local role="${1:-}" target="${2:-}" profile="${3:-repositories}" mcp="${4:-}" dir="$INFRA_DIR/webhook-relay"
     if [ "$role" = restore ]; then
-        read -r role target profile < "$dir/settings" || return 1
+        read -r role target profile mcp < "$dir/settings" || return 1
     fi
     [[ "$profile" = repositories || "$profile" = with-telegram ]] || return 1
     dualpath --help | grep -q hooks-managed || { err "Install DualPath with hooks-managed support first."; return 1; }
     if [ -f "$dir/settings" ] && [ "$(cut -d ' ' -f1 "$dir/settings")" != "$role" ]; then
         err "Wrong relay role for these backups."; return 1
     fi
+    if [ -n "$mcp" ]; then
+        valid_domain "$mcp" && [ "$mcp" != "$target" ] || return 1
+    fi
     case "$role" in
-        origin) relay_origin "$target" "$profile" || return 1 ;;
-        edge) relay_edge "$target" "$profile" || return 1 ;;
+        origin) relay_origin "$target" "$profile" "$mcp" || return 1 ;;
+        edge)
+            relay_edge "$target" "$profile" || return 1
+            if [ -n "$mcp" ]; then relay_edge "$mcp" mcp || return 1; fi ;;
         *) err "Expected origin CONTAINER:PORT, edge DOMAIN or restore"; return 1 ;;
     esac
-    mkdir -p "$dir" && printf '%s %s %s\n' "$role" "$target" "$profile" > "$dir/settings"
+    mkdir -p "$dir" && printf '%s %s %s%s\n' "$role" "$target" "$profile" "${mcp:+ $mcp}" > "$dir/settings"
 }
 
 # Opt-in, local HTTP jobs. Only data travels from the container to the host.
@@ -11766,8 +11798,8 @@ Usage:
   sudo hideploy update     install the latest GitHub release (${HIDEPLOY_REPO})
   sudo hideploy schedule check|enable|disable|history DOMAIN
   sudo hideploy schedule restore
-  sudo hideploy webhook-relay origin CONTAINER:PORT [with-telegram]
-  sudo hideploy webhook-relay edge DOMAIN [with-telegram]
+  sudo hideploy webhook-relay origin CONTAINER:PORT [with-telegram] [MCP_DOMAIN]
+  sudo hideploy webhook-relay edge DOMAIN [with-telegram] [MCP_DOMAIN]
   sudo hideploy webhook-relay restore
   sudo hideploy backup-run run one backup now (this is what the nightly job calls)
   sudo hideploy cleanup-run run the safe disk cleanup now (the weekly job calls this)

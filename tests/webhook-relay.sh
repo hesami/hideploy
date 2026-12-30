@@ -22,6 +22,10 @@ if grep -q telegram "$dir/relay.conf"; then exit 1; fi
 rm "$dir/relay.conf"
 step_nginx_install
 grep -Fq 'set $backend http://app:3000;' "$dir/relay.conf"
+webhook_relay origin app:3000 with-telegram mcp.example.org
+webhook_relay restore
+grep -Fq 'server_name mcp.example.org;' "$dir/relay.conf"
+grep -Fq 'location = /api/telegram/webhook' "$dir/relay.conf"
 rm "$dir/settings"
 conf="$NGINX_DIR/conf.d/hooks.example.org.conf"
 echo unrelated > "$conf"
@@ -32,6 +36,15 @@ webhook_relay edge hooks.example.org with-telegram
 grep -Fq 'location = /api/telegram/webhook' "$conf"
 grep -Fq 'if ($request_method != POST)' "$conf"
 grep -Fq 'proxy_pass http://unix:' "$conf"
+mkdir -p "$NGINX_DIR/letsencrypt/live/mcp.example.org"
+echo dummy > "$NGINX_DIR/letsencrypt/live/mcp.example.org/fullchain.pem"
+webhook_relay edge hooks.example.org with-telegram mcp.example.org
+webhook_relay restore
+mcpconf="$NGINX_DIR/conf.d/mcp.example.org.conf"
+grep -Fq 'api/mcp/oauth/token' "$mcpconf"
+grep -Fq 'proxy_set_header Cookie "";' "$mcpconf"
+if grep -Eq 'telegram|webhooks|oauth/authorize' "$mcpconf" || grep -q 'api/mcp' "$conf"; then exit 1; fi
+if webhook_relay edge hooks.example.org with-telegram hooks.example.org; then exit 1; fi
 nginx_test_reload() { return 1; }
 if webhook_relay edge hooks.example.org; then exit 1; fi
 grep -Fq 'location = /api/telegram/webhook' "$conf"

@@ -569,6 +569,8 @@ sudo hideploy webhook-relay origin my-app:3000 with-telegram
 sudo hideploy webhook-relay edge hooks.example.org with-telegram
 ```
 
+For a separate MCP hostname, append `mcp.example.org` to both commands after the profile. Point its DNS to the edge before running them. Only /api/mcp, /api/mcp/oauth/token and the two OAuth discovery paths are proxied without cookies. Keep browser consent on the application domain. Restore replays both hosts from settings.
+
 Only POST /api/webhooks/repositories/<id> and optionally POST /api/telegram/webhook
 are forwarded. The app must authenticate each request. Use one origin/edge pair
 per installation. A first activation briefly restarts DualPath. No public TCP
