@@ -572,3 +572,35 @@ and recreates the local backend or systemd socket. To rerun separately use
 prerequisites. Verify the certificate, test HTTPS with curl --resolve before
 cutover, update DNS and verify real provider deliveries. Keep the old host
 until DNS propagation completes. Use the edge's HiDeploy SSL renewal schedule.
+
+### Scheduled HTTP jobs for Node.js containers
+
+Use menu 12 or `sudo hideploy schedule check example.org`. Opt in with
+`sudo hideploy schedule enable example.org`. The host needs cron, flock,
+Docker and /usr/local/bin/hideploy. Include /app/hideploy.jobs in the final
+image and supply CRON_SECRET and PORT (default 3000) at runtime. Example:
+
+```text
+# minute hour job (UTC)
+* * queue
+*/15 * reports
+30 5 digest
+```
+
+Minutes accept 0–59, * or */N for N in 2,3,4,5,6,10,12,15,20,30.
+Hours accept 0–23 or *. Use unpadded numbers. List up to 32 unique lowercase
+names starting with a letter and containing letters, digits or hyphens.
+Each minute the host validates the running image's schedule, including after
+image changes. It never evaluates project shell commands. Node calls GET
+/api/cron/NAME on loopback with a bearer token inside that container.
+Handlers must return a successful JSON object. A reported failure count,
+HTTP error, redirect, timeout or invalid response fails the job.
+
+Use `sudo hideploy schedule history example.org` for journal entries.
+Configured notification channels receive a failure and recovery event per
+incident. Per-job locks skip overlapping slots on this host. Use idempotent
+handlers because a timed-out request may continue on the application server.
+There is no automatic replay of missed slots. Disable the previous host with
+`sudo hideploy schedule disable example.org` and let in-flight work finish
+before migrating. Restore the server-config backup on one host only. Shared
+nginx setup or `sudo hideploy schedule restore` reinstalls the cron entry.

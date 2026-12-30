@@ -871,6 +871,7 @@ run_all_prepare() {
 
 step_nginx_install() {
     install_shared_nginx || return 1
+    if [ -d "$JOBS_DIR" ]; then jobs_install || return 1; fi
     if [ -s "$INFRA_DIR/webhook-relay/settings" ]; then
         info "Restoring the configured private webhook relay"
         webhook_relay restore || { err "Check DualPath pairing, Docker network and edge DNS."; return 1; }
@@ -3532,6 +3533,7 @@ project_remove() {
     read -r -p "${C_RED}Type the domain name to confirm ($domain): ${C_RESET}" typed
     [ "$typed" = "$domain" ] || { info "Cancelled."; return 0; }
     [ "$USE_DATABASE" = "yes" ] && confirm "Make a database backup first?" y && project_backup "$path"
+    jobs_manage disable "$domain" || return 1
     dc down --remove-orphans 2>/dev/null || docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1
     rm -f "$NGINX_DIR/conf.d/$domain.conf"; nginx_test_reload >/dev/null 2>&1
     if [ -d "$NGINX_DIR/letsencrypt/live/$domain" ] && confirm "Delete the SSL certificate for $domain?" y; then
@@ -8064,6 +8066,7 @@ menu_mail() {
 #     announced once, repeated as a reminder after a day, and announced again when it is fixed.
 
 NOTIFY_EVENTS=(
+    "schedule_fail|Scheduled job failed|on"
     "deploy_fail|Deployment failed|on"
     "deploy_ok|Deployment succeeded|on"
     "rollback|Rollback to an earlier version|on"
@@ -8242,6 +8245,9 @@ nf_compose() {
     NF_LINES=()
     case "$NF_KIND" in reminder) pre="Reminder: " ;; resolved) res="yes" ;; esac
     case "$NF_EVENT" in
+        schedule_fail) ico="❌"; tag="FAILED"; title="Scheduled job failed"
+                      if [ "$res" = yes ]; then ico="🟢"; tag="RESOLVED"; title="Scheduled job recovered"; fi
+                      NF_LINES+=("$NF_DETAIL") ;;
         deploy_ok)    ico="✅"; tag="OK";     title="Deployment succeeded"; nf_lines_deploy ;;
         deploy_fail)  ico="❌"; tag="FAILED"; title="Deployment FAILED"; nf_lines_deploy
                       NF_LINES+=("The previous version may still be running. Fix the problem and push again, or roll back:")
@@ -10704,6 +10710,176 @@ webhook_relay() {
     mkdir -p "$dir" && printf '%s %s %s\n' "$role" "$target" "$profile" > "$dir/settings"
 }
 
+# Opt-in, local HTTP jobs. Only data travels from the container to the host.
+JOBS_DIR="$INFRA_DIR/schedules"
+JOBS_CRON=/etc/cron.d/hideploy-schedules
+
+jobs_parse() {
+    local minute hour job extra count=0
+    local -A seen=()
+    while read -r minute hour job extra || [[ -n "$minute" ]]; do
+        [[ -z "$minute" || "$minute" == '#'* ]] && continue
+        [[ "$minute" =~ ^(\*|\*/(2|3|4|5|6|10|12|15|20|30)|[1-5]?[0-9])$ &&
+           "$hour" =~ ^(\*|[0-9]|1[0-9]|2[0-3])$ &&
+           "$job" =~ ^[a-z][a-z0-9-]{0,62}$ && -z "$extra" ]] || return 1
+        [[ -z "${seen[$job]:-}" && "$count" -lt 32 ]] || return 1
+        seen[$job]=1
+        count=$((count+1))
+        printf '%s %s %s\n' "$minute" "$hour" "$job"
+    done
+    (( count > 0 ))
+}
+
+jobs_due() {
+    local minute="$1" hour="$2" now="$3" current="$4"
+    [[ "$hour" = '*' || "$hour" = "$current" ]] || return 1
+    case "$minute" in
+        '*') return 0 ;;
+        '*/'*) (( now % ${minute:2} == 0 )) ;;
+        *) [[ "$minute" = "$now" ]] ;;
+    esac
+}
+
+jobs_manifest() {
+    local raw
+    raw=$(timeout 10 docker exec "$1" node -e '
+        const fs = require("node:fs");
+        const path = "/app/hideploy.jobs";
+        if (!process.env.CRON_SECRET?.trim() || !fs.statSync(path).isFile() || fs.statSync(path).size > 8192) process.exit(1);
+        process.stdout.write(fs.readFileSync(path));
+    ' | head -c 8193) || return 1
+    (( ${#raw} <= 8192 )) && jobs_parse <<< "$raw"
+}
+
+jobs_request() {
+    timeout 200 docker exec -i "$1" node - "$2" <<'NODE'
+const job = process.argv[2];
+const secret = process.env.CRON_SECRET;
+const port = Number(process.env.PORT || 3000);
+if (!secret || !/^[a-z][a-z0-9-]{0,62}$/.test(job) || !Number.isInteger(port) || port < 1 || port > 65535) process.exit(1);
+fetch('http://127.0.0.1:' + port + '/api/cron/' + job, {
+  headers: {Authorization: 'Bearer ' + secret},
+  redirect: 'error', signal: AbortSignal.timeout(180000)
+}).then(async response => {
+  if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) process.exit(1);
+  const result = await response.json();
+  if (!result || typeof result !== 'object' || Array.isArray(result) || result.ok === false || result.error ||
+      Object.entries(result).some(([key, value]) => /failed$/i.test(key) && Number(value) > 0)) process.exit(1);
+}).catch(() => process.exit(1));
+NODE
+}
+
+jobs_report() {
+    local domain="$1" job="$2" status="$3" marker="$JOBS_DIR/$1/$2.failed"
+    logger -t hideploy-schedules -- "$domain $job $status"
+    if [[ "$status" = FAILED ]]; then
+        if [[ ! -e "$marker" ]]; then
+            nf_emit schedule_fail "DOMAIN=$domain" "DETAIL=$domain / $job" "KIND=problem"
+            touch "$marker"
+        fi
+    elif [[ "$status" = OK && -e "$marker" ]]; then
+        nf_emit schedule_fail "DOMAIN=$domain" "DETAIL=$domain / $job" "KIND=resolved"
+        rm -f "$marker"
+    fi
+}
+
+jobs_run() (
+    local domain="$1" id="$2" job="$3" slot="$4" state="$JOBS_DIR/$1/$3.slot"
+    exec 9>>"$state.lock" || exit 1
+    flock -n 9 || { jobs_report "$domain" "$job" SKIPPED; exit 0; }
+    [[ -f "$JOBS_DIR/$domain/enabled" ]] || exit 0
+    if [[ -f "$state" && "$(cat "$state")" = "$slot" ]]; then exit 0; fi
+    echo "$slot" > "$state" || exit 1
+    if jobs_request "$id" "$job" >/dev/null 2>&1; then
+        jobs_report "$domain" "$job" OK
+    else
+        jobs_report "$domain" "$job" FAILED
+        exit 1
+    fi
+)
+
+jobs_project() {
+    local domain="$1" container id manifest minute hour job rc=0 pid
+    local -a children=()
+    container=$(cat "$JOBS_DIR/$domain/enabled") || return 1
+    [[ "$container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]] || return 1
+    id=$(docker inspect --type container -f '{{.Id}}' "$container" 2>/dev/null) || id=''
+    if [[ -z "$id" ]] || ! manifest=$(jobs_manifest "$id" 2>/dev/null); then
+        jobs_report "$domain" _manifest FAILED
+        return 1
+    fi
+    if [[ -e "$JOBS_DIR/$domain/_manifest.failed" ]]; then jobs_report "$domain" _manifest OK; fi
+    while read -r minute hour job; do
+        jobs_due "$minute" "$hour" "$2" "$3" || continue
+        jobs_run "$domain" "$id" "$job" "$4" &
+        children+=("$!")
+    done <<< "$manifest"
+    for pid in "${children[@]}"; do wait "$pid" || rc=1; done
+    return "$rc"
+}
+
+jobs_tick() {
+    local file domain slot rc=0 pid
+    local -a children=()
+    slot=$(date -u +%Y%m%d%H%M)
+    for file in "$JOBS_DIR"/*/enabled; do
+        [[ -f "$file" ]] || continue
+        domain=$(basename "$(dirname "$file")")
+        valid_domain "$domain" || continue
+        jobs_project "$domain" "$((10#${slot:10:2}))" "$((10#${slot:8:2}))" "$slot" &
+        children+=("$!")
+    done
+    for pid in "${children[@]}"; do wait "$pid" || rc=1; done
+    return "$rc"
+}
+
+jobs_install() {
+    local self
+    self=$(readlink -f "${BASH_SOURCE[0]}") || return 1
+    [[ "$self" = /usr/local/bin/hideploy ]] || { err "Install HiDeploy in /usr/local/bin first."; return 1; }
+    systemctl is-active --quiet cron || { err "Start cron first."; return 1; }
+    printf 'SHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n* * * * * root %s schedule-tick\n' "$self" > "$JOBS_CRON.tmp" &&
+        chmod 644 "$JOBS_CRON.tmp" && mv "$JOBS_CRON.tmp" "$JOBS_CRON"
+}
+
+jobs_manage() {
+    local action="${1:-}" domain="${2:-}" container manifest
+    if [[ "$action" = restore ]]; then jobs_install; return $?; fi
+    valid_domain "$domain" || { err "Invalid project domain"; return 1; }
+    case "$action" in
+        disable) rm -f "$JOBS_DIR/$domain/enabled"; return $? ;;
+        history) journalctl -t hideploy-schedules --no-pager -o short-iso --grep=" ${domain//./\\.} |^${domain//./\\.} " -n 50; return $? ;;
+        check|enable)
+            container=$(kv_get "$PROJECTS_DIR/$domain/.deploy.env" CONTAINER_NAME)
+            [[ "$container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]] || { err "Unknown project"; return 1; }
+            manifest=$(jobs_manifest "$container") || { err "Check the running image, /app/hideploy.jobs and CRON_SECRET."; return 1; }
+            echo "$manifest"
+            if [[ "$action" = check ]]; then
+                if [[ -f "$JOBS_DIR/$domain/enabled" ]]; then echo enabled; else echo disabled; fi
+                return 0
+            fi
+            jobs_install && install -d -m 700 "$JOBS_DIR" "$JOBS_DIR/$domain" &&
+                echo "$container" > "$JOBS_DIR/$domain/enabled.tmp" &&
+                mv "$JOBS_DIR/$domain/enabled.tmp" "$JOBS_DIR/$domain/enabled" ;;
+        *) err "Use check, enable, disable, history or restore"; return 1 ;;
+    esac
+}
+
+menu_jobs() {
+    local domain choice
+    section "Scheduled HTTP jobs (Node.js)"
+    read -r -p "Project domain: " domain
+    echo "1) Check schedule (UTC)   2) Enable   3) Disable   4) History"
+    read -r -p "Select: " choice
+    case "$choice" in
+        1) jobs_manage check "$domain" ;;
+        2) jobs_manage enable "$domain" ;;
+        3) jobs_manage disable "$domain" ;;
+        4) jobs_manage history "$domain" ;;
+    esac
+    pause
+}
+
 usage() {
     cat <<EOF
 HiDeploy $HIDEPLOY_VERSION — deploy Laravel, Next.js and Node.js microservice projects from GitLab to your own server
@@ -10713,6 +10889,8 @@ Usage:
   hideploy --version       show the installed version
   hideploy --help          show this help
   sudo hideploy update     install the latest GitHub release (${HIDEPLOY_REPO})
+  sudo hideploy schedule check|enable|disable|history DOMAIN
+  sudo hideploy schedule restore
   sudo hideploy webhook-relay origin CONTAINER:PORT [with-telegram]
   sudo hideploy webhook-relay edge DOMAIN [with-telegram]
   sudo hideploy webhook-relay restore
@@ -10732,6 +10910,12 @@ main() {
         update)
             [ "$EUID" -eq 0 ] || { err "Run as root: sudo hideploy update"; exit 1; }
             curl -fsSL "https://raw.githubusercontent.com/${HIDEPLOY_REPO}/main/install.sh" | bash
+            exit $? ;;
+        schedule|schedule-tick)
+            [ "$EUID" -eq 0 ] || { err "Run as root"; exit 1; }
+            if [[ "$1" = schedule-tick ]]; then jobs_tick; exit $?; fi
+            shift
+            jobs_manage "$@"
             exit $? ;;
         webhook-relay)
             [ "$EUID" -eq 0 ] || { err "Run as root"; exit 1; }
@@ -10781,6 +10965,7 @@ main() {
         echo " 9) Email                       (own mail server for all your domains: mailboxes, webmail)"
         echo "10) Notifications               (alerts by email and Telegram: deployments, backups, stopped services)"
         echo "11) Updates and versions        (check updates, upgrade PostgreSQL/MariaDB/Redis, PHP and Node per project)"
+        echo "12) Scheduled jobs              (local HTTP jobs, schedules and history)"
         echo " 0) Exit"
         read -r -p "Select: " c; echo ""
         case "$c" in
@@ -10795,6 +10980,7 @@ main() {
             9) menu_mail ;;
             10) menu_notify ;;
             11) menu_updates ;;
+            12) menu_jobs ;;
             0) ok "Bye."; exit 0 ;;
             *) err "Invalid option."; sleep 1 ;;
         esac
