@@ -211,7 +211,7 @@ The server uses **one SSH key** for all projects. Add it as a read-only *Deploy 
 | Deployment history | `/var/www/projects/<domain>/.deploy.history` |
 | Shared Redis (optional) | `/var/www/infrastructure/redis` |
 | Weekly cleanup schedule / log | `/etc/cron.d/hideploy-cleanup` / `/var/log/hideploy-cleanup.log` |
-| Generated project files | `/root/hideploy-templates/<domain>` |
+| Generated project files | `/var/lib/hideploy/templates/<domain>` |
 | SSL renewal | `/usr/local/bin/hideploy-renew-ssl` + `/etc/cron.d/hideploy-ssl-renew` (daily 03:17 Asia/Tehran) |
 | Mail server: config (accounts, aliases, DKIM keys) / messages | `/var/www/infrastructure/mail/config` / `/var/www/infrastructure/mail/data` |
 | Webmail (optional) | `/var/www/infrastructure/webmail` |
@@ -235,7 +235,7 @@ Open a project in **Manage Projects** and choose **Project settings**:
 
 - **Memory limit:** change it any time; the container restarts with the new limit. HiDeploy warns if all limits together exceed 80% of the server's RAM.
 - **Extra domains (`www` and others):** visitors of an extra domain are redirected permanently to the main domain. The SSL certificate is extended to cover the new name, so create its DNS record first. Removing an extra domain stops serving it (the certificate keeps listing the name until its next re-issue, which is harmless).
-- **Change the main domain:** renames the project folder, moves nginx and SSL to the new name and restarts the container. Afterwards **commit the new `.gitlab-ci.yml`** (it contains the folder path; a copy is prepared in `/root/hideploy-templates/<new-domain>`), update `APP_URL` / `NEXT_PUBLIC_*` values, and re-add the old domain as an extra domain if you want it to redirect.
+- **Change the main domain:** renames the project folder, moves nginx and SSL to the new name and restarts the container. Afterwards **commit the new `.gitlab-ci.yml`** (it contains the folder path; a copy is prepared in `/var/lib/hideploy/templates/<new-domain>`), update `APP_URL` / `NEXT_PUBLIC_*` values, and re-add the old domain as an extra domain if you want it to redirect.
 - **Upload size limit:** nginx and, for Laravel projects with the newest generated files, PHP.
 - **Redis:** *Shared Services → Redis* installs one password-protected Redis for all projects (data on disk, eviction only for keys with an expiry, so queue jobs are never evicted). Each project can then use it: Laravel (cache, sessions and/or queues, with a per-project key prefix) or Next.js and Node.js microservices (`REDIS_URL` in `.env`). Laravel needs a Redis client: the PHP extension, or `composer require predis/predis` in your project (HiDeploy checks and tells you).
 
@@ -607,3 +607,20 @@ There is no automatic replay of missed slots. Disable the previous host with
 `sudo hideploy schedule disable example.org` and let in-flight work finish
 before migrating. Restore the server-config backup on one host only. Shared
 nginx setup or `sudo hideploy schedule restore` reinstalls the cron entry.
+
+## Private HTTPS egress (menu 13)
+
+Start the HiTunnel proxy with root access on the host and install socat. Select a profile, an internal Docker network and a space-separated list of public HTTPS hostnames. Attach the application to that external network in its Compose file. Keep its normal application network too. Only the listed aliases route through the shared nginx stream container. One local socket per name limits CONNECT destinations. TLS verification stays in the application.
+
+Use `sudo hideploy egress list NAME` to view settings and `sudo hideploy egress test NAME` for host-side TLS checks. Test real requests from inside the application too. Editing the list recreates only the profile relay and interrupts its current connections. Use `sudo hideploy egress restore` after restoring infrastructure.
+
+## Recovery from O3 (menu 6 → 10)
+
+Keep the original passphrase, endpoint, bucket, prefix and access keys outside both hosts. File backups must be enabled. Snapshots include the project working tree and Git metadata, application settings, managed uploads, encrypted SQL dumps, server configuration including HiTunnel keys, and an encrypted checksum inventory. Keep the bucket private. Generated dependencies, caches and runtime sockets must be regenerated. External object storage, unrelated host applications such as Xray, third-party accounts and unmanaged volumes require their own backups.
+
+1. On fresh Ubuntu with public IPv4, install HiDeploy and use Prepare Server for essentials and Docker. Set the **original** passphrase in menu 6 → 2 and the S3 destination in 6 → 4. Use a Python version with tarfile.data_filter. Do not deploy projects or start shared services yet.
+2. Choose 6 → 10, the original hostname folder and a successful v2.4 recovery point. Verify decrypts and stages the files. Drill also imports each database into a fresh network-isolated Docker container, compares base table counts and removes the test container. Allow disk space for both copies, extracted files and the largest restored database. A drill does not launch project code or verify application data row by row.
+3. For an actual replacement, stop the previous hosts. Rebuild the outside host first and Iran second, from matching trusted backups. Rebuild requires an empty Docker host and explicit RESTORE confirmation. Provide both new IPs when asked. Runner and proxy users must exist or be provisioned. The wizard restores the saved tunnel pairing, prepares the shared services, imports SQL, builds applications and restores the web relay. Jobs require separate confirmation. The process runs trusted code, may migrate schemas and is not atomic. After a failed partial rebuild investigate before retrying on a fresh host.
+4. Check DNS, certificates, provider IP restrictions, firewall, Runner authentication, scheduled jobs and the next off-site backup. Verify webhooks after DNS cutover. Re-register external integrations if credentials were revoked. The O3 destination and passphrase are never recovered from the backup itself.
+
+For the current hostname use `sudo hideploy recovery verify YYYY-MM-DD_HHMMSS` or `sudo hideploy recovery drill YYYY-MM-DD_HHMMSS`.

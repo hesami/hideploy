@@ -43,7 +43,7 @@ NGINX_DIR="$INFRA_DIR/nginx"
 DB_DIR="$INFRA_DIR/database"
 PROJECTS_DIR="$BASE_DIR/projects"
 CONFIG_FILE="$INFRA_DIR/config.env"
-TEMPLATES_DIR="/root/hideploy-templates"
+TEMPLATES_DIR="/var/lib/hideploy/templates"
 BACKUP_DIR="/var/backups/hideploy"
 
 NGINX_CONTAINER="global-nginx"
@@ -4330,6 +4330,7 @@ bk_run_inner() {
     mkdir -m 700 "$dir" || return 1
     echo "[$(date -Is)] Backup $run started (HiDeploy $HIDEPLOY_VERSION)"
 
+    local inventory="" image=""
     # 1) every project: database dump + files
     projects="$(find "$PROJECTS_DIR" -mindepth 2 -maxdepth 2 -name .deploy.env -printf '%h\n' | sort)" || return 1
     [ -n "$projects" ] || { echo "No managed projects found."; return 1; }
@@ -4376,6 +4377,17 @@ bk_run_inner() {
                 fi
             fi
         fi
+        if [ -d "$INFRA_DIR" ] && [ "$(bk_val INCLUDE_FILES yes)" = yes ]; then
+            if ! tar -C "$p" --exclude=node_modules --exclude=./vendor --exclude=./.next --exclude=./storage/logs --exclude=./storage/framework --exclude=./storage/app --exclude=./.env --exclude=./.deploy.env -czf - . | bk_encrypt "$dir/source-$dom.tar.gz.gpg"; then
+                echo "Source snapshot failed for $dom"; fail=$((fail+1))
+            fi
+            if [ "$use_db" = no ]; then
+                inventory+="$dom none - 0 -"$'\n'
+            elif [ -z "$reason" ]; then
+                image=$(docker inspect -f '{{.Config.Image}}' "$(db_container_of "$eng")") || fail=$((fail+1))
+                inventory+="$dom $eng $db $tables $image"$'\n'
+            fi
+        fi
     done <<< "$projects"
 
     # 2) server configuration (the passphrase and destination keys are deliberately NOT included)
@@ -4385,6 +4397,9 @@ bk_run_inner() {
         [ -n "$f" ] && [ -e "/$f" ] && extras+=("$f")
     done
     if [ -d "$INFRA_DIR" ]; then
+        for f in etc/dualpath usr/local/sbin/dualpath etc/cron.d/hideploy-schedules etc/cron.d/hideploy-notify etc/systemd/system/gitlab-runner.service.d/95-dualpath-order.conf; do
+            [ ! -e "/$f" ] || extras+=("$f")
+        done
         if { tar -C / --exclude="${INFRA_DIR#/}/backup" --exclude="${INFRA_DIR#/}/mail/data" -czf - "${INFRA_DIR#/}" "${extras[@]}" 2>/dev/null || [ $? -eq 1 ]; } \
                 | bk_encrypt "$dir/server-config.tar.gz.gpg"; then
             echo "  server configuration: ok"
@@ -4402,6 +4417,11 @@ bk_run_inner() {
         fi
     fi
 
+    if [ -n "$inventory" ] && [ "$fail" -eq 0 ]; then
+        if ! dr_accounts | bk_encrypt "$dir/accounts.json.gpg" || ! printf '%s' "$inventory" | bk_encrypt "$dir/recovery.tsv.gpg" || ! dr_seal "$dir"; then
+            fail=$((fail+1))
+        fi
+    fi
     if ! ls "$dir"/*.gpg >/dev/null 2>&1; then
         echo "  nothing was backed up"; fail=$((fail+1))
     else
@@ -4720,6 +4740,7 @@ menu_backups() {
         echo " 7) Turn the nightly backup ON / OFF"
         echo " 8) Restore a database from a backup"
         echo " 9) Decrypt a backup file (project files / server config)"
+        echo "10) Disaster recovery: verify / test / rebuild an empty host from S3"
         echo " 0) Back"
         read -r -p "Select: " c; echo ""
         case "$c" in
@@ -4732,6 +4753,7 @@ menu_backups() {
             7) run_item bk_toggle ;;
             8) run_item bk_restore_menu ;;
             9) run_item bk_decrypt_menu ;;
+            10) run_item dr_menu ;;
             0) return ;;
             *) err "Invalid option."; sleep 1 ;;
         esac
@@ -10562,6 +10584,564 @@ menu_services() {
 }
 
 # Fixed routes on both hops. Never proxy arbitrary application paths.
+# A sealed inventory binds each artifact to this recovery point.
+dr_seal() (
+    set -eo pipefail
+    local dir="$1"
+    (
+        cd "$dir" || exit 1
+        sha256sum -- *.gpg
+    ) | bk_encrypt "$dir/inventory.sha256.gpg" || exit 1
+)
+
+dr_drill_db() (
+    set -eo pipefail
+    local engine="$1" db="$2" dump="$3" image="$4" expected="$5" id name i count
+    [[ "$expected" =~ ^[1-9][0-9]*$ ]] && valid_db_name "$engine" "$db" || exit 1
+    name="hd-drill-$(openssl rand -hex 6)"
+    local -a env ready
+    case "$engine:$image" in
+        postgres:postgres:*) env=(-e POSTGRES_HOST_AUTH_METHOD=trust); ready=(pg_isready -U postgres) ;;
+        mariadb:mariadb:*) env=(-e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1); ready=(mariadb-admin ping -uroot) ;;
+        *) err "Unexpected engine image"; exit 1 ;;
+    esac
+    id=$(docker run --name "$name" --network none --memory 512m --cpus 0.65 --pids-limit 256 -d "${env[@]}" "$image") || exit 1
+    trap 'docker rm -fv "$id" >/dev/null' EXIT
+    for i in {1..90}; do
+        if docker exec "$id" sh -c 'case "$(cat /proc/1/comm)" in postgres|mariadbd) exit 0;; *) exit 1;; esac' >/dev/null 2>&1 &&
+           docker exec "$id" "${ready[@]}" >/dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    if [ "$engine" = postgres ]; then
+        docker exec "$id" createdb -U postgres "$db" || exit 1
+        gzip -dc "$dump" | docker exec -i "$id" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d "$db" >/dev/null || exit 1
+        count=$(docker exec "$id" psql -XAt -U postgres -d "$db" -c "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') AND schemaname !~ '^pg_temp_'") || exit 1
+    else
+        gzip -dc "$dump" | docker exec -i "$id" mariadb -uroot >/dev/null || exit 1
+        count=$(docker exec "$id" mariadb -uroot -BN "$db" -e "SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA=database() AND TABLE_TYPE='BASE TABLE'") || exit 1
+    fi
+    [ "$count" = "$expected" ] || { err "Table mismatch: $count / $expected"; exit 1; }
+    ok "$db: $count tables restored in isolated $image"
+)
+
+dr_unpack() (
+    set -eo pipefail
+    local src="$1" out="$2" f
+    mkdir -m700 "$out" || exit 1
+    cd "$src" || exit 1
+    test -s SHA256SUMS && ! grep -q INCOMPLETE SHA256SUMS || exit 1
+    grep -Eq '^[a-f0-9]{64}  inventory.sha256.gpg$' SHA256SUMS || exit 1
+    grep '  inventory.sha256.gpg$' SHA256SUMS | sha256sum -c --quiet - || exit 1
+    bk_decrypt inventory.sha256.gpg "$out/inventory" || exit 1
+    LC_ALL=C grep -Ev '^[a-f0-9]{64}  [a-zA-Z0-9._-]+\.gpg$' "$out/inventory" && exit 1
+    sha256sum -c --quiet "$out/inventory" || exit 1
+    grep -q '  server-config.tar.gz.gpg$' "$out/inventory" || exit 1
+    grep -q '  recovery.tsv.gpg$' "$out/inventory" || exit 1
+    while read -r hash f; do
+        bk_decrypt "$f" "$out/${f%.gpg}" || exit 1
+        case "$f" in
+            *.tar.gz.gpg) tar -tzf "$out/${f%.gpg}" >/dev/null || exit 1 ;;
+            *.sql.gz.gpg) bk_check_dump "$out/${f%.gpg}" || exit 1 ;;
+        esac
+    done <"$out/inventory"
+    test -s "$out/recovery.tsv" || exit 1
+)
+
+dr_fetch() (
+    set -eo pipefail
+    local run="$1" work="$2" dom engine db count image tmp
+    [[ $run =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ ]] || exit 1
+    mkdir -m700 "$work/remote" || exit 1
+    bk_write_rclone_env
+    bk_rc -v "$work/remote:/dst" "$RCLONE_IMAGE" copy "$(bk_s3_base)/$run" /dst --retries 2 || exit 1
+    dr_unpack "$work/remote" "$work/data" || exit 1
+    while read -r dom engine db count image; do
+        egress_valid "$dom" || exit 1
+        tmp="$work/data/source-$dom.tar.gz"
+        [ -s "$tmp" ] && [ -s "$work/data/files-$dom.tar.gz" ] || exit 1
+        tar -xOzf "$work/data/files-$dom.tar.gz" .deploy.env >/dev/null || exit 1
+        if [ "$engine" != none ]; then
+            tmp="db-$db.sql.gz"
+            [ "$engine" != postgres ] || tmp="db-pg-$db.sql.gz"
+            bk_check_dump "$work/data/$tmp" "$count" || exit 1
+        fi
+        ok "$dom: verified"
+    done <"$work/data/recovery.tsv"
+)
+
+# Rehydrate only on a fresh host. Never read project settings as shell code in a drill.
+dr_extract() {
+    python3 -I - "$1" "$2" <<'PY'
+import sys,tarfile,pathlib
+root=pathlib.Path(sys.argv[2])
+root.mkdir(parents=True,exist_ok=True)
+if not hasattr(tarfile,'data_filter'):
+    raise SystemExit("Update Python's tarfile security fixes before restoring.")
+with tarfile.open(sys.argv[1],'r:gz') as tar:
+    def safe(member,path):
+        if member.issym() and member.name in ("public/storage","./public/storage"):return None
+        clean=tarfile.data_filter(member,path)
+        if clean and clean.isdir():return clean.replace(mode=member.mode & 0o755)
+        return clean
+    tar.extractall(root,filter=safe)
+PY
+}
+
+dr_stage() (
+    set -eo pipefail
+    local data="$1" stage="$2" dom engine db count image path
+    dr_extract "$data/server-config.tar.gz" "$stage" || exit 1
+    test -d "$stage$INFRA_DIR/nginx" || exit 1
+    while read -r dom engine db count image; do
+        path="$stage$PROJECTS_DIR/$dom"
+        dr_extract "$data/source-$dom.tar.gz" "$path" || exit 1
+        dr_extract "$data/files-$dom.tar.gz" "$path" || exit 1
+        test -s "$path/.deploy.env" && test -f "$path/.env" && test -s "$path/docker-compose.prod.yml" || exit 1
+        test "$(kv_get "$path/.deploy.env" APP_PATH)" = "$PROJECTS_DIR/$dom" || exit 1
+        if [ "$engine" != none ]; then
+            test "$(project_db_value "$path" "$engine")" = "$db" || exit 1
+            project_db_value "$path" "$engine" user >/dev/null || exit 1
+            dr_password "$path" >/dev/null || exit 1
+        fi
+    done <"$data/recovery.tsv"
+)
+
+dr_password() {
+    local url pass
+    url=$(env_get "$1/.env" DATABASE_URL || :)
+    pass=$(env_get "$1/.env" DB_PASSWORD || :)
+    printf '%s\n%s\n' "$url" "$pass" | python3 -I -c '
+import sys,urllib.parse as u
+def clean(s):
+    s=s.rstrip("\r\n")
+    return s[1:-1] if len(s)>1 and s[0]==s[-1] and s[0] in (chr(39),chr(34)) else s
+url,plain=map(clean,sys.stdin)
+secret=u.unquote(u.urlsplit(url).password or "") if url else plain
+if not secret or any(c in secret for c in "\r\n\0"):sys.exit("Missing database password")
+sys.stdout.write(secret)'
+}
+
+dr_tunnel_plan() {
+    python3 -I - "$@" <<'PY'
+import ipaddress,json,pathlib,pwd,sys
+root=pathlib.Path(sys.argv[1])
+d=root/'etc/dualpath'
+cfg=json.loads((d/'config').read_text())
+local,remote=map(ipaddress.IPv4Address,sys.argv[2:4])
+if local==remote or not all(a.is_global for a in (local,remote)):sys.exit('Expected distinct public IPv4 addresses')
+conf=(d/'dualpath.conf').read_text()
+for k,new in [('LOCAL_IP',local),('REMOTE_IP',remote)]:
+    marker=k.split('_')[0].lower()+'_addrs = '
+    if conf.count(marker+cfg[k]+'\n')!=1:sys.exit('Unexpected tunnel endpoints')
+    conf=conf.replace(marker+cfg[k]+'\n',marker+str(new)+'\n')
+    cfg[k]=str(new)
+(d/'config').write_text(json.dumps(cfg))
+(d/'dualpath.conf').write_text(conf)
+w=d/'worker.json'
+if w.exists():
+    opt=json.loads(w.read_text())
+    opt['config']=cfg
+    users=json.loads((root/'accounts.json').read_text())
+    for field in ('uids','hook_uids'):
+        if field in opt:opt[field]=[pwd.getpwnam(users[str(i)]).pw_uid for i in opt[field]]
+    if opt.get('bridge'):sys.exit('Recreate the dedicated Docker bridge before restoring this profile.')
+    w.write_text(json.dumps(opt))
+print('Prepared HiTunnel role:',cfg['ROLE'])
+PY
+}
+
+dr_tunnel_start() {
+    local stage="$1" local_ip peer
+    [ -d "$stage/etc/dualpath" ] || return 0
+    [ ! -e /etc/dualpath ] && [ ! -e /usr/local/sbin/dualpath ] || return 1
+    ask "New public IPv4 of THIS host" "" local_ip
+    ask "Public IPv4 of the OTHER host" "" peer
+    dr_tunnel_plan "$stage" "$local_ip" "$peer" || return 1
+    install -m700 -d /etc/dualpath
+    cp -a "$stage/etc/dualpath/." /etc/dualpath/ || return 1
+    chmod 600 /etc/dualpath/*
+    # Use the matching installer saved in the authenticated server archive.
+    python3 -I "$stage/usr/local/sbin/dualpath" install || return 1
+    cd / || return 1
+    python3 -I - <<'PY' || return 1
+import runpy,pathlib,json,pwd
+m=runpy.run_path('/usr/local/sbin/dualpath')
+m['context'](json.loads(m['text'](m['D']/'config')))
+if m['options']():
+    m['put'](m['UNIT']/m['WORKER'],m['WORKER_UNIT'],0o644)
+    m['service']('daemon-reload')
+    m['service']('enable',m['WORKER'])
+for name,entry in m['integrations']().items():
+    if name.startswith('git:'):
+        user,key=entry
+        pwd.getpwnam(user)
+        m['run']('runuser','-u',user,'--','git','config','--global',key,m['PROXY'])
+    else:
+        path,body=m['managed_file'](name,entry.get('exclude','') if isinstance(entry,dict) else '')
+        path.parent.mkdir(parents=True,exist_ok=True)
+        if path.exists() and m['text'](path)!=body.strip():raise SystemExit('Existing proxy settings conflict')
+        m['put'](path,body,0o644)
+m['timer_sync']()
+m['service']('daemon-reload')
+PY
+    hitunnel start && hitunnel enable || return 1
+    if [ -f /etc/systemd/system/docker.service.d/90-dualpath.conf ]; then systemctl restart docker || return 1; fi
+}
+
+dr_clean_host() {
+    local containers volumes entry
+    for entry in "$INFRA_DIR"/* "$INFRA_DIR"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        [ "$entry" = "$BK_DIR" ] && [ ! -L "$entry" ] || return 1
+    done
+    containers=$(docker ps -aq) || return 1
+    volumes=$(docker volume ls -q) || return 1
+    [ -z "$containers$volumes" ] && [ ! -e /etc/dualpath ] && [ ! -e /usr/local/sbin/dualpath ] &&
+        [ ! -e "$INFRA_DIR/nginx" ] && [ ! -e "$INFRA_DIR/database" ] &&
+        [ ! -e "$INFRA_DIR/postgres" ] && [ ! -e "$INFRA_DIR/egress" ] &&
+        [ ! -e /etc/gitlab-runner/config.toml ] &&
+        { [ ! -d "$PROJECTS_DIR" ] || [ -z "$(ls -A "$PROJECTS_DIR")" ]; }
+}
+
+dr_rebuild() (
+    set -eo pipefail
+    local stage="$1" data="$2" dom engine db count image path user pass sub rh key answer
+    dr_clean_host || { err "Only an empty host can be rebuilt. Choose a drill instead."; exit 1; }
+    explain "Only use a trusted backup. This rebuilds services, runs project code and may run migrations. Stop the previous server first."
+    ask "Type RESTORE to rebuild this empty host" "" answer
+    [ "$answer" = RESTORE ] || exit 1
+    command -v socat >/dev/null || apt-get install -y --no-remove socat || exit 1
+    id "$RUNNER_USER" >/dev/null 2>&1 || step_runner_install || exit 1
+    systemctl stop gitlab-runner || exit 1
+    usermod -aG docker "$RUNNER_USER"
+    rh=$(runner_home)
+    umask 022
+    if [ -s "$stage/etc/systemd/system/gitlab-runner.service.d/95-dualpath-order.conf" ]; then
+        install -Dm644 "$stage/etc/systemd/system/gitlab-runner.service.d/95-dualpath-order.conf" /etc/systemd/system/gitlab-runner.service.d/95-dualpath-order.conf || exit 1
+    fi
+    dr_tunnel_start "$stage" || exit 1
+    step_network || exit 1
+    mkdir -p "$INFRA_DIR" "$PROJECTS_DIR"
+    cp -a "$stage$INFRA_DIR/." "$INFRA_DIR/" || exit 1
+    umask 022
+    chmod 755 "$PROJECTS_DIR"
+    load_installed_images
+    for sub in database postgres redis; do
+        [ -f "$INFRA_DIR/$sub/docker-compose.yml" ] || continue
+        docker compose -f "$INFRA_DIR/$sub/docker-compose.yml" up -d --wait --wait-timeout 180 || exit 1
+    done
+    egress_manage restore || exit 1
+    while read -r dom engine db count image; do
+        path="$PROJECTS_DIR/$dom"
+        mv -T "$stage$path" "$path" || exit 1
+        chown -R "$RUNNER_USER:$(id -gn "$RUNNER_USER")" "$path" || exit 1
+        chmod 600 "$path/.env" "$path/.deploy.env" || exit 1
+        if [ "$(kv_get "$path/.deploy.env" PROJECT_TYPE || :)" != nextjs ] && [ -f "$path/artisan" ]; then
+            chmod 755 "$path"
+            prepare_storage "$path" "$(id -u "$RUNNER_USER")" "$(id -g "$RUNNER_USER")" || exit 1
+        fi
+        for key in APP_UID APP_GID; do
+            [ -n "$(kv_get "$path/.deploy.env" "$key" || :)" ] || continue
+            if [ "$key" = APP_UID ]; then env_set "$path/.deploy.env" "$key" "$(id -u "$RUNNER_USER")"; else env_set "$path/.deploy.env" "$key" "$(id -g "$RUNNER_USER")"; fi
+        done
+        if [ "$engine" != none ]; then
+            user=$(project_db_value "$path" "$engine" user) || exit 1
+            pass=$(dr_password "$path") || exit 1
+            [ "$(dbx_db_exists "$engine" "$db")" = 0 ] && [ "$(dbx_user_exists "$engine" "$user")" = 0 ] || exit 1
+            dbx_provision "$engine" "$db" "$user" "$pass" || exit 1
+            if [ "$engine" = postgres ]; then
+                gzip -dc "$data/db-pg-$db.sql.gz" | pg_sql -d "$db" >/dev/null || exit 1
+                pg_fix_owner "$db" || exit 1
+            else
+                gzip -dc "$data/db-$db.sql.gz" | db_sql >/dev/null || exit 1
+            fi
+            [ "$(bk_table_count "$engine" "$db")" = "$count" ] || exit 1
+        fi
+    done <"$data/recovery.tsv"
+    while read -r dom engine db count image; do
+        ( load_project "$PROJECTS_DIR/$dom" && cd "$PROJECTS_DIR/$dom" && deploy_project_inner "$PWD" no ) </dev/null || exit 1
+    done <"$data/recovery.tsv"
+    local image_tag
+    image_tag=$(docker compose -f "$NGINX_DIR/docker-compose.yml" config --images) || exit 1
+    if [[ "$image_tag" =~ ^hideploy-nginx-brotli:([0-9.]+)$ ]]; then
+        docker build --build-arg "NGINX_IMAGE=nginx:${BASH_REMATCH[1]}-alpine" -t "$image_tag" "$NGINX_BROTLI_DIR" || exit 1
+    fi
+    if [ -f "$PMA_DIR/docker-compose.yml" ]; then docker compose -f "$PMA_DIR/docker-compose.yml" up -d || exit 1; fi
+    docker compose -f "$NGINX_DIR/docker-compose.yml" up -d || exit 1
+    nginx_test_reload || exit 1
+    if [ -s "$INFRA_DIR/webhook-relay/settings" ]; then webhook_relay restore || exit 1; fi
+    if [ -d "$stage$rh/.ssh" ]; then
+        test ! -e "$rh/.ssh" || exit 1
+        cp -a "$stage$rh/.ssh" "$rh/"
+        chown -R "$RUNNER_USER:$(id -gn "$RUNNER_USER")" "$rh/.ssh" || exit 1
+        chmod 700 "$rh/.ssh" || exit 1
+        find "$rh/.ssh" -type f -exec chmod 600 {} + || exit 1
+    fi
+    if [ -f "$stage/etc/gitlab-runner/config.toml" ]; then
+        cp -a "$stage/etc/gitlab-runner/." /etc/gitlab-runner/
+        systemctl enable --now gitlab-runner || exit 1
+    fi
+    if confirm "Old host stopped? Enable saved schedules and notifications now?" n; then
+        nf_spool_prepare || exit 1
+        if [ -f "$stage$RENEW_SCRIPT" ]; then install -m755 "$stage$RENEW_SCRIPT" "$RENEW_SCRIPT"; fi
+        for sub in hideploy-ssl-renew hideploy-schedules hideploy-notify hideploy-backup; do
+            if [ -f "$stage/etc/cron.d/$sub" ]; then install -m644 "$stage/etc/cron.d/$sub" "/etc/cron.d/$sub"; fi
+        done
+    fi
+    ok "Check DNS, HTTPS, runner registration and off-site backup credentials."
+)
+
+dr_accounts() {
+    python3 -I - <<'PY'
+import pwd,json,pathlib
+worker=pathlib.Path('/etc/dualpath/worker.json')
+opt=json.loads(worker.read_text()) if worker.exists() else {}
+print(json.dumps({i:pwd.getpwuid(i).pw_name for field in ('uids','hook_uids') for i in opt.get(field,[])}))
+PY
+}
+
+dr_menu() (
+    local c op run BK_HOST_OVERRIDE=""
+    banner "Disaster recovery | O3 / S3" "$C_CYAN"
+    explain "Use the original passphrase and remote storage. Verify and drill never write to live databases."
+    echo " 1) Verify encrypted files and project configuration"
+    echo " 2) Test restore in temporary offline databases"
+    echo " 3) Rebuild a NEW empty host (trusted backups only)"
+    echo " 0) Back"
+    read -rp "Select: " c
+    case "$c" in 1) op=verify;; 2) op=drill;; 3) op=rebuild;; *) return 0;; esac
+    bk_has_pass && bk_dest_s3 || { err "Set the original passphrase (2) and S3 destination (4) first."; return 1; }
+    bk_choose_source_host s3 || return 1
+    [[ $BK_HOST_OVERRIDE =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || return 1
+    bk_pick_from_list run "$(bk_list_s3)" || return 1
+    dr_run "$op" "$run"
+)
+
+dr_run() (
+    set -eo pipefail
+    umask 077
+    local op="${1:-}" run="${2:-}" work dom engine db count image file
+    case "$op" in
+        verify|drill) ;;
+        rebuild) dr_clean_host || { err "Rebuild requires a fresh host."; exit 1; } ;;
+        *) err "Choose verify, drill or rebuild"; exit 1 ;;
+    esac
+    bk_has_pass || { err "Set the original backup passphrase first."; exit 1; }
+    mkdir -p "$BACKUP_DIR"
+    work=$(mktemp -d "$BACKUP_DIR/.recovery.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$work"' EXIT
+    dr_fetch "$run" "$work" || exit 1
+    dr_stage "$work/data" "$work/stage" || { err "Recovery staging failed"; exit 1; }
+    if [ -f "$work/data/accounts.json" ]; then
+        cp "$work/data/accounts.json" "$work/stage/accounts.json" || exit 1
+        if [ "$op" = drill ] && [ -f "$work/stage/etc/dualpath/config" ]; then
+            dr_tunnel_plan "$work/stage" 1.1.1.1 8.8.8.8 || exit 1
+        fi
+    elif [ "$op" = rebuild ]; then err "Choose a newer backup with account mapping."; exit 1; fi
+    case "$op" in
+        rebuild) dr_rebuild "$work/stage" "$work/data" || exit 1 ;;
+        verify) ok "Downloaded, decrypted and verified $run" ;;
+        drill)
+            while read -r dom engine db count image; do
+                [ "$engine" != none ] || continue
+                file="db-$db.sql.gz"
+                [ "$engine" != postgres ] || file="db-pg-$db.sql.gz"
+                dr_drill_db "$engine" "$db" "$work/data/$file" "$image" "$count" </dev/null || exit 1
+            done <"$work/data/recovery.tsv"
+            ok "Isolated database restore complete" ;;
+        *) err 'Unknown recovery action'; exit 1 ;;
+    esac
+)
+
+# Private TLS egress. Only fixed HTTPS destinations get a host socket.
+egress_valid() {
+    [[ $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ && ${#1} -le 200 ]]
+}
+
+egress_apply() (
+    set -e
+    umask 077
+    local name="${1:-}" net="${2:-}" host dir id unit old
+    [ "$#" -ge 3 ] || exit 1
+    shift 2
+    [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ && $net =~ ^[a-z][a-z0-9_-]{0,50}$ && $# -gt 0 && $# -le 32 ]] || exit 1
+    for host; do egress_valid "$host" || { err "Invalid hostname: $host"; exit 1; }; done
+    [ "$(printf '%s\n' "$@" | sort -u | wc -l)" -eq "$#" ] || exit 1
+    dir="$INFRA_DIR/egress/$name"
+    command -v socat >/dev/null || { err 'Install socat on the host first.'; exit 1; }
+    systemctl is-active --quiet dualpath-tools || { err 'Start HiTunnel proxy first.'; exit 1; }
+    if [ -f "$dir/network" ] && [ "$(cat "$dir/network")" != "$net" ]; then
+        err "Network changed. Create a separate profile first."; exit 1
+    fi
+    if ! docker network inspect "$net" >/dev/null 2>&1; then docker network create --internal "$net"; fi
+    [ "$(docker network inspect -f '{{.Internal}}' "$net")" = true ] || exit 1
+    mkdir -p "$dir"
+    cd "$dir" || exit 1
+    exec 8>.lock || exit 1
+    flock -n 8 || exit 1
+    install -d -m710 -g101 socket || exit 1
+    echo "$net" >network.next
+    printf '%s\n' "$@" >domains.next || exit 1
+    cat >nginx.next <<'NG'
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log stderr warn;
+events { worker_connections 512; }
+stream {
+    map $ssl_preread_server_name $target {
+        default unix:/transport/deny.sock;
+NG
+    for host; do
+        id=$(printf %s "$host"|sha256sum|cut -c1-16)
+        unit="hd-eg-$name-$id"
+        printf '        %s unix:/transport/%s.sock;\n' "$host" "$id" >>nginx.next
+        cat > "$unit.socket" <<EOF
+[Socket]
+ListenStream=$dir/socket/$id.sock
+SocketUser=101
+SocketMode=0600
+Accept=yes
+MaxConnections=64
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target
+EOF
+        cat > "$unit@.service" <<EOF
+[Unit]
+After=dualpath-tools.service
+[Service]
+ExecStart=/usr/bin/socat -T 300 STDIO PROXY:127.0.0.1:$host:443,proxyport=13128,connect-timeout=5
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+EOF
+        install -m644 "$unit.socket" "$unit@.service" /etc/systemd/system/ || exit 1
+    done
+    cat >>nginx.next <<'NG'
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_pass $target;
+        proxy_connect_timeout 5s;
+        proxy_timeout 295s;
+    }
+}
+NG
+    chmod 644 nginx.next
+    cat >compose.next <<EOF
+services:
+  transport:
+    image: nginx:stable-alpine
+    pull_policy: missing
+    container_name: $name-egress
+    restart: unless-stopped
+    user: "101:101"
+    entrypoint: ["nginx","-g","daemon off;"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=2m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 32m
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./socket:/transport:ro
+    networks:
+      private:
+        aliases:
+EOF
+    printf '          - "%s"\n' "$@" >>compose.next
+    printf 'networks:\n  private:\n    external: true\n    name: "%s"\n' "$net" >>compose.next
+    docker compose -f compose.next config -q || exit 1
+    docker run --rm --network none --user 101:101 --entrypoint nginx -v "$dir/nginx.next:/etc/nginx/nginx.conf:ro" nginx:stable-alpine -t || exit 1
+    systemctl daemon-reload
+    for host; do
+        id=$(printf %s "$host"|sha256sum|cut -c1-16)
+        systemctl enable --now "hd-eg-$name-$id.socket" || exit 1
+    done
+    [ ! -f nginx.conf ] || cp nginx.conf nginx.prev
+    [ ! -f compose.yaml ] || cp compose.yaml compose.prev
+    mv nginx.next nginx.conf
+    mv compose.next compose.yaml
+    if ! docker compose up -d --force-recreate --wait --wait-timeout 30; then
+        if [ -f compose.prev ]; then
+            mv compose.prev compose.yaml
+            mv nginx.prev nginx.conf
+            docker compose up -d --force-recreate
+        fi
+        exit 1
+    fi
+    if [ -f domains ]; then
+        while read -r old; do
+            grep -Fxq "$old" domains.next && continue
+            id=$(printf %s "$old"|sha256sum|cut -c1-16)
+            unit="hd-eg-$name-$id"
+            systemctl disable --now "$unit.socket"
+            rm -f "/etc/systemd/system/$unit.socket" "/etc/systemd/system/$unit@.service" "$unit.socket" "$unit@.service"
+        done <domains
+        systemctl daemon-reload
+    fi
+    mv domains.next domains
+    mv network.next network
+    ok "$name-egress ready. Attach the app to external network $net."
+)
+
+egress_manage() {
+    local op="${1:-}" name="${2:-}" dir
+    local -a hosts
+    if [ "$op" = restore ]; then
+        for dir in "$INFRA_DIR"/egress/*/domains; do
+            [ -f "$dir" ] || continue
+            egress_manage reload "$(basename "$(dirname "$dir")")" || return 1
+        done
+        return 0
+    fi
+    [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ ]] || return 1
+    dir="$INFRA_DIR/egress/$name"
+    case "$op" in
+        apply) shift; egress_apply "$@" ;;
+        reload) mapfile -t hosts <"$dir/domains" || return 1
+                egress_apply "$name" "$(cat "$dir/network")" "${hosts[@]}" ;;
+        list) cat "$dir/network" "$dir/domains" ;;
+        test)
+            local host id code
+            while read -r host; do
+                egress_valid "$host" || return 1
+                id=$(printf %s "$host"|sha256sum|cut -c1-16)
+                code=$(curl -qsS --max-time 12 --noproxy '*' --unix-socket "$dir/socket/$id.sock" -o /dev/null -w '%{http_code}' "https://$host/") || code=000
+                if [ "$code" = 000 ]; then err "$host: TLS failed"; else ok "$host: TLS verified (HTTP $code)"; fi
+            done < "$dir/domains" ;;
+        *) err "Use egress apply NAME NETWORK HOST... | list NAME | reload NAME | restore"; return 1 ;;
+    esac
+}
+
+egress_menu() {
+    local name net domains
+    explain "Only selected HTTPS domains use HiTunnel. The application must share the private Docker network."
+    ask "Profile (short name)" codebin name
+    [[ "$name" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || return 1
+    local dir="$INFRA_DIR/egress/$name"
+    if [ -s "$dir/domains" ]; then
+        egress_manage list "$name"
+        echo " 1) Check TLS to each destination  2) Edit list  0) Back"
+        local action
+        read -rp "Select: " action
+        case "$action" in 1) egress_manage test "$name"; return $?;; 2) :;; *) return 0;; esac
+    fi
+    ask "Private Docker network" "$(cat "$dir/network" 2>/dev/null || echo "${name}_egress")" net
+    ask "Complete hostname list, space separated" "$(paste -sd' ' "$dir/domains" 2>/dev/null || true)" domains
+    local -a hosts
+    read -ra hosts <<<"$domains"
+    confirm "Replace the domain list and restart this relay?" n || return 0
+    egress_manage apply "$name" "$net" "${hosts[@]}"
+}
+
 relay_locations() {
     local target="$1" profile="$2"
     cat <<NGINX
@@ -10927,6 +11507,9 @@ Usage:
   sudo hideploy cleanup-run run the safe disk cleanup now (the weekly job calls this)
   sudo hideploy security-check  print the security report (firewall, fail2ban, updates, SSH, ports, files)
   sudo hideploy notify-run  send waiting notifications and check the server (the every-minute job calls this)
+  sudo hideploy egress list|test|reload NAME   manage a private HTTPS relay
+  sudo hideploy egress apply NAME NETWORK HOST... | egress restore
+  sudo hideploy recovery verify|drill|rebuild YYYY-MM-DD_HHMMSS
   sudo hideploy notify-test send a test notification to every switched-on channel
 EOF
 }
@@ -10946,6 +11529,11 @@ main() {
             if [[ "$1" = schedule-tick ]]; then jobs_tick; exit $?; fi
             shift
             jobs_manage "$@"
+            exit $? ;;
+        recovery|egress)
+            [ "$EUID" -eq 0 ] || { err "Run as root"; exit 1; }
+            action="$1"; shift
+            if [ "$action" = recovery ]; then dr_run "$@"; else egress_manage "$@"; fi
             exit $? ;;
         webhook-relay)
             [ "$EUID" -eq 0 ] || { err "Run as root"; exit 1; }
@@ -10996,6 +11584,7 @@ main() {
         echo "10) Notifications               (alerts by email and Telegram: deployments, backups, stopped services)"
         echo "11) Updates and versions        (check updates, upgrade PostgreSQL/MariaDB/Redis, PHP and Node per project)"
         echo "12) Scheduled jobs              (local HTTP jobs, schedules and history)"
+        echo "13) Outbound HTTPS             (HiTunnel egress)"
         echo " 0) Exit"
         read -r -p "Select: " c; echo ""
         case "$c" in
@@ -11011,6 +11600,7 @@ main() {
             10) menu_notify ;;
             11) menu_updates ;;
             12) menu_jobs ;;
+            13) run_item egress_menu ;;
             0) ok "Bye."; exit 0 ;;
             *) err "Invalid option."; sleep 1 ;;
         esac
