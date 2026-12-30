@@ -5594,8 +5594,8 @@ EOF
         proxy_set_header Host $host;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_read_timeout 120s;
-        proxy_send_timeout 120s;
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
         proxy_buffering off;
     }
     location / { return 404; }
@@ -5617,12 +5617,11 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     tmpfs: ["/tmp:size=16m,mode=1777"]
-    environment: {PM2_HOME: /tmp/pm2}
-    command: ["--config=/config.json"]
+    command: ["sockudo", "--config", "/app/config/config.json"]
     volumes:
-      - ./config.json:/config.json:ro
+      - ./sockudo.json:/app/config/config.json:ro
     healthcheck:
-      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:6001/ready',r=>process.exit(r.statusCode===200?0:1))"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:6001/up"]
       interval: 5s
       timeout: 3s
       retries: 6
@@ -5640,8 +5639,25 @@ ws_apps() {
     python3 - "$@" <<'PY'
 import json, os, re, secrets, sys
 action, *args = sys.argv[1:]
-field = "appManager.array.apps"
-apps = json.load(open("config.json"))[field] if os.path.isfile("config.json") else []
+if action == "migrate":
+    apps = json.load(open("config.json"))["appManager.array.apps"]
+    for app in apps:
+        app.pop("enableClientMessages", None)
+        app["policy"] = {"features": {"enable_client_messages": False}}
+else:
+    apps = json.load(open("sockudo.json"))["app_manager"]["array"]["apps"] if os.path.isfile("sockudo.json") else []
+
+def save():
+    with open("config.next", "w") as out:
+        json.dump({"mode": "production", "host": "0.0.0.0", "port": 6001,
+                   "push": {"storage_driver": "memory", "queue_driver": "memory", "allow_memory_drivers": True},
+                   "adapter": {"driver": "local"}, "cache": {"driver": "memory"},
+                   "queue": {"driver": "memory"}, "http_api": {"usage_enabled": False},
+                   "app_manager": {"driver": "memory", "array": {"apps": apps}}}, out)
+
+if action == "migrate":
+    save()
+    sys.exit()
 if action == "list":
     print("Projects:", ", ".join(a["id"] for a in apps) or "none")
     sys.exit()
@@ -5653,7 +5669,7 @@ if action == "add":
     if app:
         sys.exit("Project already exists.")
     apps.append(dict(id=name, key=secrets.token_hex(16), secret=secrets.token_hex(32),
-                     enabled=True, enableClientMessages=False))
+                     enabled=True, policy={"features": {"enable_client_messages": False}}))
 elif not app:
     sys.exit("Unknown project.")
 elif action == "show":
@@ -5663,8 +5679,7 @@ elif action == "remove":
     apps.remove(app)
 else:
     sys.exit("Unknown action.")
-with open("config.next", "w") as out:
-    json.dump({field: apps}, out)
+save()
 PY
 }
 
@@ -5676,7 +5691,8 @@ ws_manage() (
     umask 077
     local action="$1" domain name image conf file
     local dir="$INFRA_DIR/websocket"
-    local base=quay.io/soketi/soketi:1.6.1-16-alpine
+    local base=ghcr.io/sockudo/sockudo:5.3.0
+    local pinned="$base@sha256:e8b49d8390c834a5522cc81245ff3970c8aec62b864c097e9f5cdf0aae221d3c"
     if [ "$action" = install ]; then
         docker_ready && net_exists && container_running "$NGINX_CONTAINER" || { err "Start Docker, the shared network and nginx first."; return 1; }
         install -d -m 700 "$dir" || return 1
@@ -5687,7 +5703,7 @@ ws_manage() (
     flock -n 9 || { err "Another WebSocket operation is running."; return 1; }
     domain=$(cat domain 2>/dev/null || true)
     if [ "$action" = install ]; then
-        warn "The reference Soketi 1.6.1 image uses legacy Node 16. Review the runtime before public deployment."
+        info "Sockudo uses a local adapter and keeps project credentials on this host."
         confirm "Proceed with WebSocket setup?" n || return 1
         if [ -z "$domain" ]; then
             ask "Dedicated WebSocket domain" "" domain
@@ -5700,19 +5716,33 @@ ws_manage() (
         if [ -e "$conf" ] && ! grep -qx '# HiDeploy WebSocket' "$conf"; then
             err "Refusing to overwrite a different virtual host."; return 1
         fi
-        if [ ! -f config.json ]; then
-            ask "First project slug" "" name
-            ws_apps add "$name" && chmod 644 config.next && mv config.next config.json || return 1
+        if [ -f docker-compose.yml ] && grep -q 'quay.io/soketi/soketi:' docker-compose.yml; then
+            confirm "Migrate Soketi to Sockudo with the same keys? All clients will reconnect." n || return 1
+            ws_apps migrate && chmod 644 config.next && mv config.next sockudo.json || return 1
+            cp -p docker-compose.yml compose.soketi || return 1
+            ws_compose_file "$pinned" > compose.next && mv compose.next docker-compose.yml || return 1
+            if ! ws_up; then
+                err "Sockudo startup failed. Restoring Soketi."
+                mv compose.soketi docker-compose.yml && ws_up || err "Recovery failed. Check WebSocket logs."
+                return 1
+            fi
+            rm -f compose.soketi config.json
+        else
+            if [ ! -f sockudo.json ]; then
+                [ ! -e docker-compose.yml ] && [ ! -e config.json ] || { err "Missing Sockudo configuration. Restore your backup."; return 1; }
+                ask "First project slug" "" name
+                ws_apps add "$name" && chmod 644 config.next && mv config.next sockudo.json || return 1
+            fi
+            if [ ! -f docker-compose.yml ]; then
+                ws_compose_file "$pinned" > compose.next && mv compose.next docker-compose.yml || return 1
+            fi
+            docker compose up -d --wait --wait-timeout 90 || return 1
         fi
-        if [ ! -f docker-compose.yml ]; then
-            ws_compose_file "$base@sha256:5e45fe1adbf2d4ef8022d0126a3c7e4371b7b08f35784b76a2dc353954ee885c" > compose.next && mv compose.next docker-compose.yml || return 1
-        fi
-        docker compose up -d --wait --wait-timeout 90 || return 1
         ssl_setup "$domain" global-websocket websocket || return 1
         ok "Use Show credentials to connect your project."
         return
     fi
-    [ -f docker-compose.yml ] && [ -s config.json ] || { err "Finish installation first."; return 1; }
+    [ -f docker-compose.yml ] && [ -s sockudo.json ] && grep -q "ghcr.io/sockudo/sockudo" docker-compose.yml || { err "Run Install to finish setup or migrate Soketi."; return 1; }
     case "$action" in
         status)
             echo "Domain: $domain"
@@ -5731,13 +5761,13 @@ ws_manage() (
         add|remove|update)
             container_running global-websocket || { err "Start WebSocket first."; return 1; }
             if [ "$action" = update ]; then
-                ask "Soketi image tag (pinned version)" "$base" image
-                [[ "$image" =~ ^quay.io/soketi/soketi:[0-9][a-zA-Z0-9_.-]*$ ]] || { err "Invalid Soketi image."; return 1; }
+                ask "Sockudo image tag (pinned version)" "$base" image
+                [[ "$image" =~ ^ghcr\.io/sockudo/sockudo:[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "Invalid Sockudo image."; return 1; }
                 file=docker-compose.yml
             else
                 ws_apps list
                 ask "Project slug to $action" "" name
-                file=config.json
+                file=sockudo.json
             fi
             confirm "Apply $action and reconnect ALL projects? Removed keys will stop working." n || return 1
             if [ "$action" = update ]; then
@@ -5762,7 +5792,7 @@ ws_manage() (
 menu_websocket() {
     local c
     while true; do
-        banner "Shared WebSocket (Soketi)" "$C_BLUE"
+        banner "Shared WebSocket (Sockudo)" "$C_BLUE"
         echo " 1) Install / retry HTTPS setup"
         echo " 2) Status, projects and resource usage"
         echo " 3) Add project"
@@ -10796,7 +10826,7 @@ menu_services() {
         echo " 6) Redis (optional: fast cache, sessions and queues for all projects)"
         echo " 7) PostgreSQL (optional second database server; each project chooses MariaDB or PostgreSQL)"
         echo " 8) Brotli compression (optional: smaller pages, faster loading; nginx image built for you)"
-        echo " 9) WebSocket (optional: shared Soketi, private project credentials)"
+        echo " 9) WebSocket (optional: shared Sockudo, private project credentials)"
         echo " A) Run ALL of the above in order"
         echo " 0) Back"
         read -r -p "Select: " c; echo ""
@@ -11062,7 +11092,7 @@ dr_rebuild() (
         [ -f "$INFRA_DIR/$sub/docker-compose.yml" ] || continue
         docker compose -f "$INFRA_DIR/$sub/docker-compose.yml" up -d --wait --wait-timeout 180 || exit 1
     done
-    if [ -s "$INFRA_DIR/websocket/docker-compose.yml" ] && [ -s "$INFRA_DIR/websocket/config.json" ]; then
+    if [ -s "$INFRA_DIR/websocket/docker-compose.yml" ] && { [ -s "$INFRA_DIR/websocket/sockudo.json" ] || [ -s "$INFRA_DIR/websocket/config.json" ]; }; then
         chmod 700 "$INFRA_DIR/websocket" || exit 1
         docker compose -f "$INFRA_DIR/websocket/docker-compose.yml" up -d --wait --wait-timeout 180 || exit 1
     fi

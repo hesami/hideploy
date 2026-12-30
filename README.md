@@ -245,12 +245,13 @@ Projects deployed with older generated files keep working unchanged; options tha
 
 ## Shared WebSocket service
 
-Choose **Shared Services → 9) WebSocket**. This optional service is separate from project deployment and is skipped by Run All. The reference image is pinned to Soketi 1.6.1 on legacy Node 16. Review runtime support before exposing it to public traffic.
+Choose **Shared Services → 9) WebSocket**. This optional service is separate from project deployment and is skipped by Run All. HiDeploy pins the official Sockudo 5.3.0 image by digest. This single-host setup uses the local adapter and in-memory queue and cache. External mobile push providers are disabled. The bundled push subsystem uses volatile memory and must not be used for durable mobile notifications. The application remains responsible for message storage and resynchronization after reconnects.
 
 1. Point a dedicated hostname at nginx. Allow HTTP for the ACME challenge and HTTPS for WSS. If using a CDN, enable WebSocket upgrades and bypass caching on this hostname.
 2. Choose Install, enter the hostname and a project slug, then complete the usual certificate prompt. Retry Install after correcting DNS. Existing keys are preserved. Enable SSL auto-renew in Shared Services.
 3. Add one slug per project. Show credentials reveals the secret only on confirmation. Keep the secret exclusively on the backend. Use the app key with the public WSS hostname on port 443. Publish signed events from the backend via HTTP to `global-websocket:6001` on `web_network`. Keep private channel authorization in the application. Only `/app/<key>` upgrades are proxied. The HTTP publishing API has no public route or host port.
-4. Check status, resource usage and logs in the same menu. Adding or removing a project or updating the image reconnects all clients. An unsuccessful health check triggers a rollback. Remove revokes that project's keys. Back up the root-only `/var/www/infrastructure/websocket` directory securely. To switch providers, configure and deploy the client and backend together.
+4. For an existing HiDeploy Soketi installation, back up the service directory, then choose Install and confirm migration. This reconnects clients and keeps app IDs, keys and secrets. A failed service health check restores the previous Compose file. Updating HiDeploy alone does not migrate a running service.
+5. Check status, resource usage and logs in the same menu. Adding or removing a project or updating the image reconnects all clients. An unsuccessful health check triggers a rollback. Remove revokes that project's keys. Back up the root-only `/var/www/infrastructure/websocket` directory securely. To switch providers, configure and deploy the client and backend together.
 
 ## Next.js projects
 
